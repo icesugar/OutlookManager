@@ -5364,6 +5364,200 @@
                 padding: 0;
             }
         }
+        .proxy-page-heading,
+        .proxy-heading-actions {
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
+        .proxy-summary-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+
+        .proxy-summary-card {
+            padding: 16px 18px;
+            border-radius: 18px;
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            background: linear-gradient(145deg, rgba(248, 250, 252, 0.96), rgba(255, 255, 255, 0.9));
+            display: grid;
+            gap: 7px;
+        }
+
+        .proxy-summary-card span {
+            color: #64748b;
+            font-size: 0.78rem;
+            font-weight: 700;
+        }
+
+        .proxy-summary-card strong {
+            color: #0f172a;
+            font-size: 1.18rem;
+        }
+
+        .proxy-bulk-panel {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 260px;
+            gap: 20px;
+            padding: 20px;
+            border-radius: 20px;
+            border: 1px solid rgba(14, 165, 233, 0.18);
+            background: linear-gradient(135deg, rgba(240, 249, 255, 0.84), rgba(248, 250, 252, 0.94));
+        }
+
+        .proxy-bulk-actions {
+            display: flex;
+            flex-direction: column;
+            align-items: stretch;
+            gap: 10px;
+        }
+
+        .proxy-bulk-note {
+            color: #475569;
+            font-size: 0.78rem;
+            line-height: 1.65;
+        }
+
+        .proxy-table-wrap {
+            overflow-x: auto;
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            border-radius: 18px;
+            background: #fff;
+        }
+
+        .proxy-table {
+            width: 100%;
+            min-width: 920px;
+            border-collapse: collapse;
+        }
+
+        .proxy-table th,
+        .proxy-table td {
+            padding: 14px 16px;
+            border-bottom: 1px solid rgba(226, 232, 240, 0.86);
+            text-align: left;
+            vertical-align: top;
+        }
+
+        .proxy-table th {
+            position: sticky;
+            top: 0;
+            z-index: 1;
+            color: #475569;
+            font-size: 0.75rem;
+            background: #f8fafc;
+        }
+
+        .proxy-table td {
+            color: #334155;
+            font-size: 0.82rem;
+            line-height: 1.55;
+        }
+
+        .proxy-table tr:last-child td {
+            border-bottom: none;
+        }
+
+        .proxy-url {
+            max-width: 340px;
+            word-break: break-all;
+            font-family: "IBM Plex Mono", Consolas, monospace;
+            color: #0f172a;
+        }
+
+        .proxy-subline {
+            margin-top: 5px;
+            color: #64748b;
+            font-size: 0.74rem;
+        }
+
+        .proxy-status {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 9px;
+            border-radius: 999px;
+            font-size: 0.72rem;
+            font-weight: 800;
+        }
+
+        .proxy-status.ok {
+            background: #dcfce7;
+            color: #166534;
+        }
+
+        .proxy-status.warning {
+            background: #fef3c7;
+            color: #92400e;
+        }
+
+        .proxy-status.off {
+            background: #e2e8f0;
+            color: #475569;
+        }
+
+        .proxy-actions {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 7px;
+        }
+
+        .proxy-actions .btn {
+            min-height: 36px;
+        }
+
+        .proxy-field-error {
+            margin-top: 6px;
+            color: #b91c1c;
+            font-size: 0.78rem;
+            font-weight: 700;
+        }
+
+        .account-proxy-summary {
+            margin-top: 8px;
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 7px;
+            color: #475569;
+            font-size: 0.76rem;
+        }
+
+        .account-proxy-pill {
+            display: inline-flex;
+            align-items: center;
+            max-width: 100%;
+            padding: 3px 8px;
+            border-radius: 999px;
+            background: rgba(14, 165, 233, 0.08);
+            border: 1px solid rgba(14, 165, 233, 0.18);
+            color: #0369a1;
+            word-break: break-all;
+        }
+
+        @media (max-width: 960px) {
+            .proxy-summary-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            .proxy-bulk-panel {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        @media (max-width: 640px) {
+            .proxy-summary-grid {
+                grid-template-columns: 1fr;
+            }
+
+            .proxy-heading-actions,
+            .proxy-heading-actions .btn {
+                width: 100%;
+            }
+        }
+
     </style>
 </head>
 <body class="app-booting">
@@ -5567,6 +5761,10 @@
                 <button class="nav-item" type="button" data-page="apiDocs" onclick="showPage('apiDocs', this)">
                     <span class="icon"></span>
                     <span class="nav-item-text">API 文档</span>
+                </button>
+                <button class="nav-item" type="button" data-page="proxyPool" onclick="showPage('proxyPool', this)">
+                    <span class="icon"></span>
+                    <span class="nav-item-text">代理池</span>
                 </button>
                 <button class="nav-item" type="button" data-page="settings" onclick="showPage('settings', this)">
                     <span class="icon"></span>
@@ -5909,6 +6107,15 @@
                             </div>
 
                             <div class="form-group">
+                                <label class="form-label" for="accountProxyUrl">代理地址</label>
+                                <input type="text" id="accountProxyUrl" class="form-input" list="accountProxyOptions" placeholder="socks5h://user:pass@host:port" autocomplete="off" aria-describedby="accountProxyHint" onblur="validateAccountProxyInput(this)">
+                                <datalist id="accountProxyOptions"></datalist>
+                                <p id="accountProxyHint" class="text-xs" style="color: #64748b; margin-top: 4px;">
+                                    支持 http、socks5、socks5h。留空时从代理池自动分配唯一出口；同一邮箱的变种邮箱会沿用原代理。
+                                </p>
+                            </div>
+
+                            <div class="form-group">
                                 <label class="form-label">账户分类（可选）</label>
                                 <select id="accountCategoryKey" class="form-input">
                                     <option value="">不分类</option>
@@ -5987,6 +6194,9 @@ example2@outlook.com----placeholder_password----refresh_token2----client_id2
 example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
                                 <p class="text-xs" style="color: #64748b; margin-top: 8px;">
                                     提示：每行一个账户，使用四个连字符（`----`）分隔字段；Graph API 支持 <code>邮箱----密码----client_id----令牌</code>，IMAP 支持 <code>邮箱----刷新令牌----客户端ID</code>，也兼容旧格式 <code>邮箱----占位密码----刷新令牌----客户端ID</code> 和 Outlook_OA2 格式 <code>邮箱----密码----client_id----refresh_token</code>
+                                </p>
+                                <p class="text-xs" style="color: #0f766e; margin-top: 6px; background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 10px; padding: 10px 12px;">
+                                    批量导入会自动从代理池按延迟和出口 IP 排序分配代理，一个邮箱组独占一个出口。同一邮箱的加号或点号变种会复用同一代理；代理不足时该账户会明确失败，不会偷偷复用其他出口。
                                 </p>
                             </div>
 
@@ -6703,6 +6913,76 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
                     </div>
                 </div>
 
+                <div id="proxyPoolPage" class="page hidden">
+                    <div class="card">
+                        <div class="flex items-center justify-between mb-6 proxy-page-heading">
+                            <div>
+                                <h3 class="font-semibold">代理池</h3>
+                                <p class="text-sm" style="color: #64748b;">批量维护 HTTP / SOCKS5 / SOCKS5H 代理，自动获取出口 IP、国家和延迟。</p>
+                            </div>
+                            <div class="flex gap-2 proxy-heading-actions">
+                                <button class="btn btn-secondary btn-sm" type="button" onclick="openProxyFallbackSettings()" id="proxyFallbackSettingsBtn">
+                                    <span></span>
+                                    设置
+                                </button>
+                                <button class="btn btn-secondary btn-sm" type="button" onclick="probeAllProxies()" id="proxyProbeAllBtn">
+                                    <span></span>
+                                    刷新全部
+                                </button>
+                                <button class="btn btn-primary btn-sm" type="button" onclick="openProxyEditor()">
+                                    <span></span>
+                                    新增代理
+                                </button>
+                            </div>
+                        </div>
+
+                        <div id="proxyPoolSummary" class="proxy-summary-grid">
+                            <div class="proxy-summary-card"><span>代理总数</span><strong id="proxyTotalCount">0</strong></div>
+                            <div class="proxy-summary-card"><span>已启用</span><strong id="proxyEnabledCount">0</strong></div>
+                            <div class="proxy-summary-card"><span>已绑定邮箱组</span><strong id="proxyAssignedCount">0</strong></div>
+                            <div class="proxy-summary-card"><span>同国家回退</span><strong id="proxyFallbackSummary">已开启 · 3 次</strong></div>
+                        </div>
+
+                        <div class="proxy-bulk-panel">
+                            <div>
+                                <label class="form-label" for="proxyBulkInput">批量增加代理</label>
+                                <textarea id="proxyBulkInput" class="form-input form-textarea" rows="7" placeholder="socks5h://user:pass@host:1080
+http://host:8080----美国住宅----US
+socks5://host:1080----备用代理"></textarea>
+                                <div class="public-share-help">每行一个代理，格式为 <code>代理地址</code> 或 <code>代理地址----备注----国家码</code>。国家码可在出口 IP 识别失败时手动覆盖。</div>
+                            </div>
+                            <div class="proxy-bulk-actions">
+                                <button class="btn btn-primary" type="button" onclick="bulkAddProxies()" id="proxyBulkAddBtn">
+                                    <span></span>
+                                    批量添加并探测
+                                </button>
+                                <button class="btn btn-secondary" type="button" onclick="document.getElementById('proxyBulkInput').value=''">
+                                    <span></span>
+                                    清空
+                                </button>
+                                <div class="proxy-bulk-note">探测会并发获取出口 IP、国家和往返延迟。新增完成后列表按可用性、延迟与出口 IP 排序。</div>
+                            </div>
+                        </div>
+
+                        <div id="proxyPoolStatus" class="public-share-status" style="margin: 18px 0;">正在加载代理池...</div>
+                        <div class="proxy-table-wrap">
+                            <table class="proxy-table" aria-label="代理池列表">
+                                <thead>
+                                    <tr>
+                                        <th>代理</th>
+                                        <th>出口 / 地区</th>
+                                        <th>延迟</th>
+                                        <th>占用</th>
+                                        <th>状态</th>
+                                        <th>操作</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="proxyPoolTableBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+
                 <div id="settingsPage" class="page hidden">
                     <div class="card">
                         <div class="flex items-center justify-between mb-6">
@@ -6797,6 +7077,23 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
                                         “全部邮件”页面只保留手动触发按钮，不再单独配置线程数。手动触发时如果后台任务正在运行，会直接展示当前同步进度。
                                     </p>
                                 </div>
+                            </div>
+
+                            <div class="api-key-panel">
+                                <h4 style="margin: 0 0 16px; color: #0f172a;">Token 保活</h4>
+                                <div class="form-group">
+                                    <label class="public-share-inline">
+                                        <input type="checkbox" id="siteSettingsKeepaliveEnabled">
+                                        <span>启用账号 Token 保活</span>
+                                    </label>
+                                    <div class="public-share-help">默认开启。服务会按周期刷新每个账号的 access token，并保存可能轮换的新 refresh token，降低 refresh token 过期导致邮箱不可用的风险。</div>
+                                </div>
+                                <div class="form-group">
+                                    <label class="form-label" for="siteSettingsKeepaliveIntervalHours">保活频率（小时）</label>
+                                    <input type="number" id="siteSettingsKeepaliveIntervalHours" class="form-input" min="1" max="168" step="1" value="4" inputmode="numeric">
+                                    <div class="public-share-help">默认每 4 小时执行一次，可设置为 1 到 168 小时。每次执行后都会记录 access token 的剩余有效期。</div>
+                                </div>
+                                <div id="siteSettingsKeepaliveState" class="public-share-status">保活状态将在读取设置后显示。</div>
                             </div>
 
                             <div class="api-key-panel">
@@ -7232,6 +7529,65 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
         </div>
     </div>
 
+    <div id="proxyEditorModal" class="modal hidden">
+        <div class="modal-content" style="max-width: 620px;">
+            <div class="modal-header">
+                <h3 id="proxyEditorTitle">新增代理</h3>
+                <button class="modal-close" type="button" onclick="closeProxyEditor()">&times;</button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="proxyEditorId">
+                <div class="form-group">
+                    <label class="form-label" for="proxyEditorUrl">代理地址 *</label>
+                    <input type="text" id="proxyEditorUrl" class="form-input" placeholder="socks5h://user:pass@host:1080" autocomplete="off" aria-describedby="proxyEditorUrlError" onblur="validateProxyEditorUrl()">
+                    <div id="proxyEditorUrlError" class="proxy-field-error hidden" role="alert"></div>
+                    <div class="public-share-help">支持 <code>http://</code>、<code>socks5://</code>、<code>socks5h://</code>。socks5h 由代理解析域名，socks5 在本地解析。</div>
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="proxyEditorLabel">备注</label>
+                    <input type="text" id="proxyEditorLabel" class="form-input" maxlength="120" placeholder="例如：美国住宅 01">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="proxyEditorCountry">国家码覆盖</label>
+                    <input type="text" id="proxyEditorCountry" class="form-input" maxlength="8" placeholder="例如 US；出口识别失败时可填写">
+                </div>
+                <label class="public-share-inline">
+                    <input type="checkbox" id="proxyEditorEnabled" checked>
+                    <span>参与新账户分配</span>
+                </label>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" type="button" onclick="closeProxyEditor()">取消</button>
+                <button class="btn btn-primary" type="button" id="proxyEditorSaveBtn" onclick="saveProxyEditor()">保存并探测</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="proxyFallbackModal" class="modal hidden">
+        <div class="modal-content" style="max-width: 560px;">
+            <div class="modal-header">
+                <h3>代理回退设置</h3>
+                <button class="modal-close" type="button" onclick="closeProxyFallbackSettings()">&times;</button>
+            </div>
+            <div class="modal-body">
+                <label class="public-share-inline">
+                    <input type="checkbox" id="proxyFallbackEnabled" checked>
+                    <span>代理连续不可用后回退到同国家代理</span>
+                </label>
+                <div class="public-share-help">回退只选择同国家、未绑定到其他邮箱组且出口 IP 不重复的代理。</div>
+                <div class="form-group" style="margin-top: 18px;">
+                    <label class="form-label" for="proxyFallbackThreshold">连续失败次数 N</label>
+                    <input type="number" id="proxyFallbackThreshold" class="form-input" min="1" max="20" step="1" value="3" inputmode="numeric">
+                    <div class="public-share-help">默认 3 次。任一网络请求成功后，该代理的连续失败计数会清零。</div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-secondary" type="button" onclick="closeProxyFallbackSettings()">取消</button>
+                <button class="btn btn-primary" type="button" id="proxyFallbackSaveBtn" onclick="saveProxyFallbackSettings()">保存设置</button>
+            </div>
+        </div>
+    </div>
+
     <div id="accountsDisplaySettingsModal" class="modal hidden">
         <div class="modal-content" style="max-width: 560px;">
             <div class="modal-header">
@@ -7289,6 +7645,7 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
             batch: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="7" rx="2"></rect><rect x="14" y="4" width="7" height="7" rx="2"></rect><rect x="14" y="15" width="7" height="7" rx="2"></rect><rect x="3" y="15" width="7" height="7" rx="2"></rect></svg>',
             classification: '<svg viewBox="0 0 24 24"><path d="M4 6h16"></path><path d="M4 12h10"></path><path d="M4 18h16"></path><circle cx="18" cy="12" r="2"></circle></svg>',
             api: '<svg viewBox="0 0 24 24"><path d="M8 9l-4 3 4 3"></path><path d="M16 9l4 3-4 3"></path><path d="M14 4l-4 16"></path></svg>',
+            proxy: '<svg viewBox="0 0 24 24"><path d="M12 2l8 4v6c0 5-3.4 8.7-8 10-4.6-1.3-8-5-8-10V6l8-4z"></path><path d="M3.5 8.5h17"></path><path d="M8 3.6c2 2.4 3.3 5.1 4 8.4 0.7-3.3 2-6 4-8.4"></path><path d="M8 20.4c2-2.4 3.3-5.1 4-8.4 0.7 3.3 2 6 4 8.4"></path></svg>',
             mail: '<svg viewBox="0 0 24 24"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z"></path><path d="M22 7l-10 7L2 7"></path></svg>',
             key: '<svg viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="4.5"></circle><path d="M12 15.5h9"></path><path d="M18 12.5v6"></path><path d="M21 13.5v4"></path></svg>',
             search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><path d="M21 21l-4.35-4.35"></path></svg>',
@@ -7381,6 +7738,8 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
         let batchTagKeys = [];
         let siteSettingsCache = null;
         let currentAdminLoginPath = '/admin';
+        let proxyPoolState = { proxies: [], count: 0, enabled_count: 0, assigned_count: 0, fallback_enabled: true, fallback_threshold: 3 };
+        let proxyPoolBusy = false;
 
         // 当前正在编辑的账户信息
         let currentEditAccount = null;
@@ -8704,11 +9063,11 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
 
         function decorateStaticUi() {
             const navButtons = document.querySelectorAll('.sidebar .nav-item[data-page]');
-            ['accounts', 'mail', 'plus', 'batch', 'classification', 'key', 'api', 'settings', 'mail'].forEach((name, index) => {
+            ['accounts', 'mail', 'plus', 'batch', 'classification', 'key', 'api', 'proxy', 'settings', 'mail'].forEach((name, index) => {
                 setButtonIcon(navButtons[index], name, true);
             });
 
-            const navLabels = ['邮箱账户管理', '全部邮件', '添加账户', '批量添加', '分类编辑', 'API 密钥', 'API 文档', '设置', '邮件列表'];
+            const navLabels = ['邮箱账户管理', '全部邮件', '添加账户', '批量添加', '分类编辑', 'API 密钥', 'API 文档', '代理池', '设置', '邮件列表'];
             navButtons.forEach((button, index) => {
                 const label = navLabels[index];
                 if (!label) return;
@@ -8761,6 +9120,12 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
             setButtonIcon(document.querySelector('#batchAddPage .btn-secondary[onclick="validateBatchFormat()"]'), 'success');
             setButtonIcon(document.querySelector('#batchAddPage .btn-secondary[onclick="loadSampleData()"]'), 'docs');
             setButtonIcon(document.querySelector('#batchAddPage .btn-secondary.btn-sm[onclick="showPage(\'classifications\')"]'), 'classification');
+            setButtonIcon(document.getElementById('proxyFallbackSettingsBtn'), 'settings');
+            setButtonIcon(document.getElementById('proxyProbeAllBtn'), 'refresh');
+            setButtonIcon(document.querySelector('#proxyPoolPage .btn-primary.btn-sm[onclick="openProxyEditor()"]'), 'plus');
+            setButtonIcon(document.getElementById('proxyBulkAddBtn'), 'plus');
+            setButtonIcon(document.getElementById('proxyEditorSaveBtn'), 'success');
+            setButtonIcon(document.getElementById('proxyFallbackSettingsBtn'), 'settings');
 
             setButtonIcon(document.getElementById('createCategoryBtn'), 'classification');
             setButtonIcon(document.getElementById('createTagBtn'), 'tags');
@@ -8921,6 +9286,7 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
                 classifications: '/classifications',
                 apiKeys: '/api-keys',
                 apiDocs: '/api-docs',
+                proxyPool: '/proxy-pool',
                 settings: '/settings'
             };
 
@@ -8939,6 +9305,7 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
                 classifications: '分类编辑',
                 apiKeys: 'API 密钥',
                 apiDocs: 'API 接口文档',
+                proxyPool: '代理池',
                 settings: '站点设置',
                 emails: '邮箱账户管理'
             };
@@ -8969,6 +9336,7 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
                 loadAllEmailSqliteRefreshStatus({ notifyOnComplete: false });
             } else if (pageName === 'addAccount') {
                 clearAddAccountForm();
+                loadAccountProxyOptions();
                 loadClassifications().catch(error => console.warn('Unable to load classifications', error));
             } else if (pageName === 'batchAdd') {
                 clearBatchForm();
@@ -8980,6 +9348,8 @@ example3@outlook.com----password3----client_id3----refresh_token3"></textarea>
                 loadApiKeys();
             } else if (pageName === 'apiDocs') {
                 initApiDocs();
+            } else if (pageName === 'proxyPool') {
+                loadProxyPool();
             } else if (pageName === 'settings') {
                 loadSiteSettings();
             } else if (pageName === 'emails') {
@@ -9561,10 +9931,52 @@ example3@live.com----password3----client_id3----refresh_token3`;
             document.getElementById('email').value = '';
             document.getElementById('refreshToken').value = '';
             document.getElementById('clientId').value = '';
+            document.getElementById('accountProxyUrl').value = '';
             document.getElementById('accountCategoryKey').value = '';
             addAccountTagKeys = [];
             updateAddAccountMethodHints();
+            validateAccountProxyInput(document.getElementById('accountProxyUrl'));
             renderTagOptionGrid('addAccountTagsSelector', 'addAccountTagsEmpty', addAccountTagKeys, 'toggleAddAccountTag');
+        }
+
+        async function loadAccountProxyOptions() {
+            const options = document.getElementById('accountProxyOptions');
+            if (!options) return;
+            try {
+                const data = await apiRequest('/proxy-pool');
+                proxyPoolState = data;
+                const available = (Array.isArray(data.proxies) ? data.proxies : [])
+                    .filter(item => item.enabled)
+                    .sort((left, right) => {
+                        const leftLatency = Number(left.latency_ms) || Number.POSITIVE_INFINITY;
+                        const rightLatency = Number(right.latency_ms) || Number.POSITIVE_INFINITY;
+                        return leftLatency - rightLatency || String(left.exit_ip || '').localeCompare(String(right.exit_ip || ''));
+                    });
+                options.innerHTML = available.map(item => {
+                    const exitIp = item.exit_ip || '出口未知';
+                    const country = item.effective_country || item.country || '地区未知';
+                    const latency = item.latency_ms ? `${item.latency_ms}ms` : '延迟未知';
+                    return `<option value="${escapeHtml(item.url)}" label="${escapeHtml(`${country} · ${exitIp} · ${latency}`)}"></option>`;
+                }).join('');
+            } catch (error) {
+                console.warn('Unable to load account proxy options', error);
+            }
+        }
+
+        function validateAccountProxyInput(input) {
+            if (!input) return true;
+            const value = String(input.value || '').trim();
+            const hint = document.getElementById('accountProxyHint');
+            const valid = !value || /^(https?|socks5h?):\/\/[^\s]+:\d+$/i.test(value);
+            input.setAttribute('aria-invalid', valid ? 'false' : 'true');
+            input.style.borderColor = valid ? '' : '#ef4444';
+            if (hint) {
+                hint.textContent = valid
+                    ? '支持 http、socks5、socks5h。留空时从代理池自动分配唯一出口；同一邮箱的变种邮箱会沿用原代理。'
+                    : '代理地址格式不正确，应包含协议、主机和端口，例如 socks5h://user:pass@host:1080。';
+                hint.style.color = valid ? '#64748b' : '#b91c1c';
+            }
+            return valid;
         }
 
         function clearBatchForm() {
@@ -9614,11 +10026,17 @@ example3@live.com----password3----client_id3----refresh_token3`;
             const email = document.getElementById('email').value.trim();
             const refreshToken = document.getElementById('refreshToken').value.trim();
             const clientId = document.getElementById('clientId').value.trim();
+            const proxyUrl = document.getElementById('accountProxyUrl').value.trim();
             const categoryKey = document.getElementById('accountCategoryKey').value.trim();
             const tagKeys = [...addAccountTagKeys];
 
             if (!email || !refreshToken || !clientId) {
                 showNotification('请填写所有必填字段', 'warning');
+                return;
+            }
+            if (!validateAccountProxyInput(document.getElementById('accountProxyUrl'))) {
+                document.getElementById('accountProxyUrl').focus();
+                showNotification('请填写有效的代理地址，或留空让代理池自动分配', 'warning');
                 return;
             }
 
@@ -9635,7 +10053,8 @@ example3@live.com----password3----client_id3----refresh_token3`;
                         client_id: clientId,
                         auth_method: authMethod,
                         category_key: categoryKey || null,
-                        tag_keys: tagKeys
+                        tag_keys: tagKeys,
+                        proxy_url: proxyUrl || null
                     })
                 });
                 showNotification(`${authMethod === 'graph' ? 'Graph' : 'IMAP'} 连接测试成功，账户配置正确`, 'success');
@@ -9644,6 +10063,310 @@ example3@live.com----password3----client_id3----refresh_token3`;
             } finally {
                 testBtn.disabled = false;
                 testBtn.innerHTML = buttonLabel('search', '测试连接');
+            }
+        }
+
+        async function loadProxyPool(showSuccess = false) {
+            const status = document.getElementById('proxyPoolStatus');
+            if (status) status.textContent = '正在加载代理池...';
+            try {
+                const data = await apiRequest('/proxy-pool');
+                proxyPoolState = {
+                    proxies: Array.isArray(data.proxies) ? data.proxies : [],
+                    count: Number(data.count) || 0,
+                    enabled_count: Number(data.enabled_count) || 0,
+                    assigned_count: Number(data.assigned_count) || 0,
+                    fallback_enabled: data.fallback_enabled !== false,
+                    fallback_threshold: Number(data.fallback_threshold) || 3
+                };
+                renderProxyPool();
+                if (showSuccess) showNotification('代理池已刷新', 'success');
+            } catch (error) {
+                if (status) status.textContent = '代理池读取失败：' + error.message;
+                showNotification('加载代理池失败: ' + error.message, 'error');
+            }
+        }
+
+        function renderProxyPool() {
+            const total = document.getElementById('proxyTotalCount');
+            const enabled = document.getElementById('proxyEnabledCount');
+            const assigned = document.getElementById('proxyAssignedCount');
+            const fallback = document.getElementById('proxyFallbackSummary');
+            if (total) total.textContent = String(proxyPoolState.count || 0);
+            if (enabled) enabled.textContent = String(proxyPoolState.enabled_count || 0);
+            if (assigned) assigned.textContent = String(proxyPoolState.assigned_count || 0);
+            if (fallback) {
+                fallback.textContent = proxyPoolState.fallback_enabled
+                    ? `已开启 · ${proxyPoolState.fallback_threshold} 次`
+                    : '已关闭';
+            }
+
+            const body = document.getElementById('proxyPoolTableBody');
+            const status = document.getElementById('proxyPoolStatus');
+            if (!body) return;
+            const proxies = Array.isArray(proxyPoolState.proxies) ? proxyPoolState.proxies : [];
+            if (!proxies.length) {
+                body.innerHTML = '<tr><td colspan="6"><div class="selection-empty">代理池为空。请在上方批量添加代理，或点击“新增代理”。</div></td></tr>';
+                if (status) status.textContent = '暂无代理。批量添加邮箱前至少需要一个可用代理。';
+                return;
+            }
+
+            body.innerHTML = proxies.map(item => {
+                const latency = Number(item.latency_ms) || 0;
+                const usedBy = Array.isArray(item.used_by) ? item.used_by : [];
+                const checkedAt = item.last_checked_at ? new Date(item.last_checked_at).toLocaleString() : '尚未探测';
+                const statusClass = !item.enabled ? 'off' : (item.exit_ip ? 'ok' : 'warning');
+                const statusText = !item.enabled ? '已停用' : (item.exit_ip ? '可分配' : '待恢复');
+                const country = item.effective_country || item.country || '地区未知';
+                const countryCode = item.effective_country_code || item.country_code || '';
+                return `
+                    <tr>
+                        <td>
+                            <div class="proxy-url">${escapeHtml(item.url || '')}</div>
+                            <div class="proxy-subline">${escapeHtml(item.label || '未命名代理')} · 探测：${escapeHtml(checkedAt)}</div>
+                            ${item.last_error ? `<div class="proxy-subline" style="color:#b45309;">${escapeHtml(item.last_error)}</div>` : ''}
+                        </td>
+                        <td>
+                            <div>${escapeHtml(item.exit_ip || '出口未取到')}</div>
+                            <div class="proxy-subline">${escapeHtml(country)}${countryCode ? ` · ${escapeHtml(countryCode)}` : ''}</div>
+                        </td>
+                        <td>${latency ? `${latency} ms` : '—'}</td>
+                        <td>${usedBy.length ? usedBy.map(email => `<div class="proxy-subline">${escapeHtml(email)}</div>`).join('') : '<span class="proxy-subline">未占用</span>'}</td>
+                        <td><span class="proxy-status ${statusClass}">${escapeHtml(statusText)}</span><div class="proxy-subline">失败 ${Number(item.failure_count) || 0} 次</div></td>
+                        <td>
+                            <div class="proxy-actions">
+                                <button class="btn btn-secondary btn-sm" type="button" onclick="probeProxyEntry('${escapeHtml(item.id || '')}')">${buttonLabel('refresh', '探测')}</button>
+                                <button class="btn btn-secondary btn-sm" type="button" onclick="openProxyEditor('${escapeHtml(item.id || '')}')">${buttonLabel('settings', '编辑')}</button>
+                                <button class="btn btn-secondary btn-sm" type="button" onclick="toggleProxyEntry('${escapeHtml(item.id || '')}', ${item.enabled ? 'false' : 'true'})">${buttonLabel('clear', item.enabled ? '停用' : '启用')}</button>
+                                <button class="btn btn-danger btn-sm" type="button" onclick="deleteProxyEntry('${escapeHtml(item.id || '')}')">${buttonLabel('delete', '删除')}</button>
+                            </div>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+            if (status) status.textContent = `共 ${proxies.length} 个代理，${proxyPoolState.assigned_count || 0} 个邮箱组已绑定账号级代理。`;
+        }
+
+        function validateProxyEditorUrl() {
+            const input = document.getElementById('proxyEditorUrl');
+            const error = document.getElementById('proxyEditorUrlError');
+            const value = input ? input.value.trim() : '';
+            const valid = /^(https?|socks5h?):\/\/[^\s]+:\d+$/i.test(value);
+            if (error) {
+                error.textContent = valid ? '' : '请输入包含协议、主机和端口的代理地址，例如 socks5h://host:1080。';
+                error.classList.toggle('hidden', valid);
+            }
+            if (input) {
+                input.setAttribute('aria-invalid', valid ? 'false' : 'true');
+                input.style.borderColor = valid ? '' : '#ef4444';
+            }
+            return valid;
+        }
+
+        function openProxyEditor(proxyId = '') {
+            const item = proxyId
+                ? (proxyPoolState.proxies || []).find(proxy => proxy.id === proxyId)
+                : null;
+            document.getElementById('proxyEditorTitle').textContent = item ? '维护代理' : '新增代理';
+            document.getElementById('proxyEditorId').value = item ? item.id : '';
+            document.getElementById('proxyEditorUrl').value = item ? (item.url || '') : '';
+            document.getElementById('proxyEditorLabel').value = item ? (item.label || '') : '';
+            document.getElementById('proxyEditorCountry').value = item ? (item.country_override || '') : '';
+            document.getElementById('proxyEditorEnabled').checked = item ? item.enabled !== false : true;
+            document.getElementById('proxyEditorUrlError').classList.add('hidden');
+            document.getElementById('proxyEditorModal').classList.remove('hidden');
+            requestAnimationFrame(() => document.getElementById('proxyEditorUrl').focus());
+        }
+
+        function closeProxyEditor() {
+            document.getElementById('proxyEditorModal').classList.add('hidden');
+        }
+
+        async function saveProxyEditor() {
+            if (!validateProxyEditorUrl()) {
+                document.getElementById('proxyEditorUrl').focus();
+                return;
+            }
+            const button = document.getElementById('proxyEditorSaveBtn');
+            const proxyId = document.getElementById('proxyEditorId').value;
+            const payload = {
+                url: document.getElementById('proxyEditorUrl').value.trim(),
+                label: document.getElementById('proxyEditorLabel').value.trim(),
+                country_override: document.getElementById('proxyEditorCountry').value.trim().toUpperCase(),
+                enabled: document.getElementById('proxyEditorEnabled').checked
+            };
+            button.disabled = true;
+            button.innerHTML = buttonLabel('loading', '保存中...', 'spinning');
+            try {
+                if (proxyId) {
+                    const result = await apiRequest('/proxy-pool', {
+                        method: 'PUT',
+                        body: JSON.stringify({ id: proxyId, ...payload })
+                    });
+                    showNotification(
+                        result.ok ? '代理配置已保存并探测完成' : '代理配置已保存，但出口探测暂未成功',
+                        result.ok ? 'success' : 'warning'
+                    );
+                } else {
+                    const result = await apiRequest('/proxy-pool', {
+                        method: 'POST',
+                        body: JSON.stringify(payload)
+                    });
+                    showNotification(result.ok ? '代理已添加并探测完成' : '代理已添加，但出口探测暂未成功', result.ok ? 'success' : 'warning');
+                }
+                closeProxyEditor();
+                await loadProxyPool();
+                await loadAccountProxyOptions();
+            } catch (error) {
+                showNotification('保存代理失败: ' + error.message, 'error');
+            } finally {
+                button.disabled = false;
+                button.innerHTML = buttonLabel('success', '保存并探测');
+            }
+        }
+
+        async function probeProxyEntry(proxyId) {
+            if (!proxyId || proxyPoolBusy) return;
+            proxyPoolBusy = true;
+            try {
+                const result = await apiRequest('/proxy-pool/probe', {
+                    method: 'POST',
+                    body: JSON.stringify({ id: proxyId })
+                });
+                showNotification(
+                    result.ok ? `探测完成：${result.exit_ip} · ${result.country || '地区未知'} · ${result.latency_ms}ms` : '代理探测未获取到可用出口',
+                    result.ok ? 'success' : 'warning'
+                );
+                await loadProxyPool();
+            } catch (error) {
+                showNotification('探测代理失败: ' + error.message, 'error');
+            } finally {
+                proxyPoolBusy = false;
+            }
+        }
+
+        async function probeAllProxies() {
+            if (proxyPoolBusy) return;
+            const button = document.getElementById('proxyProbeAllBtn');
+            proxyPoolBusy = true;
+            if (button) {
+                button.disabled = true;
+                button.innerHTML = buttonLabel('loading', '探测中...', 'spinning');
+            }
+            try {
+                const result = await apiRequest('/proxy-pool/probe-all', { method: 'POST' });
+                showNotification(`探测完成：成功 ${result.successful} 个，失败 ${result.failed} 个`, result.failed ? 'warning' : 'success');
+                await loadProxyPool();
+            } catch (error) {
+                showNotification('刷新代理失败: ' + error.message, 'error');
+            } finally {
+                proxyPoolBusy = false;
+                if (button) {
+                    button.disabled = false;
+                    button.innerHTML = buttonLabel('refresh', '刷新全部');
+                }
+            }
+        }
+
+        async function bulkAddProxies() {
+            const input = document.getElementById('proxyBulkInput');
+            const text = input ? input.value.trim() : '';
+            if (!text) {
+                showNotification('请先输入代理地址', 'warning');
+                input?.focus();
+                return;
+            }
+            const button = document.getElementById('proxyBulkAddBtn');
+            button.disabled = true;
+            button.innerHTML = buttonLabel('loading', '添加并探测中...', 'spinning');
+            try {
+                const result = await apiRequest('/proxy-pool/bulk', {
+                    method: 'POST',
+                    body: JSON.stringify({ text })
+                });
+                showNotification(result.message || '批量代理处理完成', result.failed?.length ? 'warning' : 'success');
+                if (input) input.value = '';
+                await loadProxyPool();
+                await loadAccountProxyOptions();
+            } catch (error) {
+                showNotification('批量添加代理失败: ' + error.message, 'error');
+            } finally {
+                button.disabled = false;
+                button.innerHTML = buttonLabel('plus', '批量添加并探测');
+            }
+        }
+
+        async function toggleProxyEntry(proxyId, enabled) {
+            try {
+                await apiRequest('/proxy-pool/toggle', {
+                    method: 'POST',
+                    body: JSON.stringify({ id: proxyId, enabled })
+                });
+                await loadProxyPool();
+                showNotification(enabled ? '代理已启用' : '代理已停用，现有邮箱绑定保持不变', 'success');
+            } catch (error) {
+                showNotification('更新代理状态失败: ' + error.message, 'error');
+            }
+        }
+
+        async function deleteProxyEntry(proxyId) {
+            const item = (proxyPoolState.proxies || []).find(proxy => proxy.id === proxyId);
+            if (!item) return;
+            if (!window.confirm(`确认删除代理 ${item.url}？已被邮箱占用的代理不能删除。`)) return;
+            try {
+                await apiRequest('/proxy-pool/delete', {
+                    method: 'POST',
+                    body: JSON.stringify({ id: proxyId })
+                });
+                await loadProxyPool();
+                showNotification('代理已删除', 'success');
+            } catch (error) {
+                showNotification('删除代理失败: ' + error.message, 'error');
+            }
+        }
+
+        async function openProxyFallbackSettings() {
+            try {
+                const settings = await apiRequest('/proxy-pool/settings');
+                document.getElementById('proxyFallbackEnabled').checked = settings.enabled !== false;
+                document.getElementById('proxyFallbackThreshold').value = String(settings.threshold || 3);
+                document.getElementById('proxyFallbackModal').classList.remove('hidden');
+                requestAnimationFrame(() => document.getElementById('proxyFallbackEnabled').focus());
+            } catch (error) {
+                showNotification('读取代理回退设置失败: ' + error.message, 'error');
+            }
+        }
+
+        function closeProxyFallbackSettings() {
+            document.getElementById('proxyFallbackModal').classList.add('hidden');
+        }
+
+        async function saveProxyFallbackSettings() {
+            const enabled = document.getElementById('proxyFallbackEnabled').checked;
+            const threshold = Number.parseInt(document.getElementById('proxyFallbackThreshold').value, 10);
+            if (!Number.isInteger(threshold) || threshold < 1 || threshold > 20) {
+                showNotification('连续失败次数需为 1 到 20 的整数', 'warning');
+                document.getElementById('proxyFallbackThreshold').focus();
+                return;
+            }
+            const button = document.getElementById('proxyFallbackSaveBtn');
+            button.disabled = true;
+            button.innerHTML = buttonLabel('loading', '保存中...', 'spinning');
+            try {
+                const saved = await apiRequest('/proxy-pool/settings', {
+                    method: 'PUT',
+                    body: JSON.stringify({ enabled, threshold })
+                });
+                proxyPoolState.fallback_enabled = saved.enabled !== false;
+                proxyPoolState.fallback_threshold = Number(saved.threshold) || 3;
+                renderProxyPool();
+                closeProxyFallbackSettings();
+                showNotification('代理回退设置已保存', 'success');
+            } catch (error) {
+                showNotification('保存代理回退设置失败: ' + error.message, 'error');
+            } finally {
+                button.disabled = false;
+                button.innerHTML = buttonLabel('settings', '保存设置');
             }
         }
 
@@ -9831,6 +10554,19 @@ example3@live.com----password3----client_id3----refresh_token3`;
             }
         }
 
+        function maskProxyAddress(proxyUrl = '') {
+            return String(proxyUrl || '').replace(/(socks5h?:\/\/|https?:\/\/)([^:/@]+):([^@]+)@/i, '$1$2:***@');
+        }
+
+        function formatTokenRemaining(account) {
+            if (!account || !account.token_expires_at) return 'Token 有效期未知';
+            const expiresAt = new Date(account.token_expires_at);
+            if (Number.isNaN(expiresAt.getTime())) return 'Token 有效期未知';
+            const remainingMinutes = Math.max(0, Math.round((expiresAt.getTime() - Date.now()) / 60000));
+            if (remainingMinutes <= 0) return 'Access Token 已过期';
+            return `Access Token 剩余约 ${remainingMinutes} 分钟`;
+        }
+
         function renderAccountsList() {
             const accountsList = document.getElementById('accountsList');
             if (!accountsList) return;
@@ -9852,6 +10588,10 @@ example3@live.com----password3----client_id3----refresh_token3`;
                     ? `<div class="account-tags">${tagDetails.map(tag =>
                         `<span class="account-tag">${escapeHtml(getTagLabel(tag))}</span>`).join('')}</div>`
                     : '';
+                const proxyLabel = account.proxy_url
+                    ? `<span class="account-proxy-pill" title="账号级代理">${escapeHtml(maskProxyAddress(account.proxy_url))}</span>
+                       <span>${escapeHtml(account.proxy_exit_ip || '出口待探测')} · ${escapeHtml(account.proxy_country || '地区未知')}</span>`
+                    : '<span style="color: #b91c1c; font-weight: 700;">未绑定账号代理，网络请求会被阻止</span>';
                 const isSelected = selectedAccountIds.has(account.email_id);
                 const cardClasses = [
                     'account-item',
@@ -9867,6 +10607,7 @@ example3@live.com----password3----client_id3----refresh_token3`;
                                 <h4>${account.email_id}</h4>
                                 <p>接入方式: <strong>${authMethodLabel}</strong> · 健康状态: <strong style="color: ${health.color};">${health.label}</strong> · ${health.score} 分</p>
                                 <p style="color: #64748b;">${escapeHtml(health.summary)} · 上次检查：${escapeHtml(health.checkedAt)}</p>
+                                <div class="account-proxy-summary">${proxyLabel}<span>${escapeHtml(formatTokenRemaining(account))}</span></div>
                                 <div class="account-tags">${categoryHtml}</div>
                                 ${tagsHtml}
                             </div>
@@ -9958,11 +10699,17 @@ example3@live.com----password3----client_id3----refresh_token3`;
             const email = document.getElementById('email').value.trim();
             const refreshToken = document.getElementById('refreshToken').value.trim();
             const clientId = document.getElementById('clientId').value.trim();
+            const proxyUrl = document.getElementById('accountProxyUrl').value.trim();
             const categoryKey = document.getElementById('accountCategoryKey').value.trim();
             const tagKeys = [...addAccountTagKeys];
 
             if (!email || !refreshToken || !clientId) {
                 showNotification('请填写所有必填字段', 'warning');
+                return;
+            }
+            if (!validateAccountProxyInput(document.getElementById('accountProxyUrl'))) {
+                document.getElementById('accountProxyUrl').focus();
+                showNotification('请填写有效的代理地址，或留空让代理池自动分配', 'warning');
                 return;
             }
 
@@ -9979,7 +10726,8 @@ example3@live.com----password3----client_id3----refresh_token3`;
                         client_id: clientId,
                         auth_method: authMethod,
                         category_key: categoryKey || null,
-                        tag_keys: tagKeys
+                        tag_keys: tagKeys,
+                        proxy_url: proxyUrl || null
                     })
                 });
 
@@ -11591,6 +12339,31 @@ Authorization: Bearer om_your_api_key
             showNotification(`${label}已复制到剪贴板`, 'success');
         }
 
+        function renderKeepaliveState(config = {}, message = '') {
+            const element = document.getElementById('siteSettingsKeepaliveState');
+            if (!element) return;
+            const state = config.keepalive_state && typeof config.keepalive_state === 'object'
+                ? config.keepalive_state
+                : {};
+            const enabled = config.keepalive_enabled !== false;
+            const interval = Number(config.keepalive_interval_hours) || 4;
+            const parts = [
+                enabled ? `已启用，每 ${interval} 小时执行` : '已停用',
+            ];
+            if (state.last_run_at) {
+                parts.push(`上次执行 ${formatDateTime(state.last_run_at)}，成功 ${Number(state.checked) || 0} 个，失败 ${Number(state.failed) || 0} 个`);
+            } else {
+                parts.push('尚未执行首轮保活');
+            }
+            if (state.next_run_at && enabled) {
+                parts.push(`下次计划 ${formatDateTime(state.next_run_at)}`);
+            }
+            if (state.last_error) {
+                parts.push(`最近错误：${state.last_error}`);
+            }
+            element.textContent = message || parts.join(' · ');
+        }
+
         async function loadSiteSettings(showReloadMessage = false) {
             const statusElement = document.getElementById('siteSettingsStatus');
             if (statusElement) {
@@ -11620,6 +12393,9 @@ Authorization: Bearer om_your_api_key
                 document.getElementById('siteSettingsAllEmailRetentionDays').value = String(config.all_email_sqlite_retention_days || 30);
                 document.getElementById('siteSettingsNetworkProxyEnabled').checked = !!config.network_proxy_enabled;
                 document.getElementById('siteSettingsNetworkProxyUrl').value = config.network_proxy_url || '';
+                document.getElementById('siteSettingsKeepaliveEnabled').checked = config.keepalive_enabled !== false;
+                document.getElementById('siteSettingsKeepaliveIntervalHours').value = String(config.keepalive_interval_hours || 4);
+                renderKeepaliveState(config);
                 toggleShareDomainSettings();
                 renderSiteSettingsStatus(config);
                 if (showReloadMessage) {
@@ -11653,6 +12429,8 @@ Authorization: Bearer om_your_api_key
             const allEmailRetentionDays = Number.parseInt(document.getElementById('siteSettingsAllEmailRetentionDays').value, 10);
             const networkProxyEnabled = document.getElementById('siteSettingsNetworkProxyEnabled').checked;
             const networkProxyUrl = document.getElementById('siteSettingsNetworkProxyUrl').value.trim();
+            const keepaliveEnabled = document.getElementById('siteSettingsKeepaliveEnabled').checked;
+            const keepaliveIntervalHours = Number.parseInt(document.getElementById('siteSettingsKeepaliveIntervalHours').value, 10);
             if (networkProxyEnabled && !networkProxyUrl) {
                 showNotification('启用出站代理后必须填写代理地址', 'warning');
                 return;
@@ -11703,6 +12481,11 @@ Authorization: Bearer om_your_api_key
                 showNotification('全部邮件保留天数需为 1 到 3650 天的整数', 'warning');
                 return;
             }
+            if (!Number.isInteger(keepaliveIntervalHours) || keepaliveIntervalHours < 1 || keepaliveIntervalHours > 168) {
+                showNotification('保活频率需为 1 到 168 小时的整数', 'warning');
+                document.getElementById('siteSettingsKeepaliveIntervalHours').focus();
+                return;
+            }
 
             saveBtn.disabled = true;
             saveBtn.innerHTML = buttonLabel('loading', '保存中...', 'spinning');
@@ -11728,7 +12511,11 @@ Authorization: Bearer om_your_api_key
                         all_email_sqlite_auto_sync_interval_minutes: allEmailAutoSyncIntervalMinutes,
                         all_email_sqlite_retention_days: allEmailRetentionDays,
                         network_proxy_enabled: networkProxyEnabled,
-                        network_proxy_url: networkProxyUrl
+                        network_proxy_url: networkProxyUrl,
+                        keepalive_enabled: keepaliveEnabled,
+                        keepalive_interval_hours: keepaliveIntervalHours,
+                        proxy_fallback_enabled: siteSettingsCache?.proxy_fallback_enabled !== false,
+                        proxy_fallback_threshold: Number(siteSettingsCache?.proxy_fallback_threshold) || 3
                     })
                 });
 
@@ -11750,8 +12537,11 @@ Authorization: Bearer om_your_api_key
                 document.getElementById('siteSettingsAllEmailRetentionDays').value = String(config.all_email_sqlite_retention_days || 30);
                 document.getElementById('siteSettingsNetworkProxyEnabled').checked = !!config.network_proxy_enabled;
                 document.getElementById('siteSettingsNetworkProxyUrl').value = config.network_proxy_url || '';
+                document.getElementById('siteSettingsKeepaliveEnabled').checked = config.keepalive_enabled !== false;
+                document.getElementById('siteSettingsKeepaliveIntervalHours').value = String(config.keepalive_interval_hours || 4);
+                renderKeepaliveState(config, `Token 保活设置已更新：${config.keepalive_enabled === false ? '已停用' : `每 ${config.keepalive_interval_hours || 4} 小时执行`}`);
                 toggleShareDomainSettings();
-                renderSiteSettingsStatus(config, '设置已保存，主页介绍、后台入口、公开分享域名、Turnstile 和全部邮件同步配置都已更新。');
+                renderSiteSettingsStatus(config, '设置已保存，主页介绍、后台入口、公开分享域名、Turnstile、全部邮件同步和 Token 保活配置都已更新。');
                 showNotification('站点设置已保存', 'success');
 
                 if (currentAdminLoginPath !== previousAdminPath) {
@@ -13740,6 +14530,7 @@ Authorization: Bearer om_your_api_key
                 '/classifications': 'classifications',
                 '/api-keys': 'apiKeys',
                 '/api-docs': 'apiDocs',
+                '/proxy-pool': 'proxyPool',
                 '/settings': 'settings'
             };
 

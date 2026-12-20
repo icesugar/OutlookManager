@@ -2,4 +2,5 @@ fastapi[all]==0.104.1
 httpx==0.25.2
 aioimaplib==2.0.1
 pydantic[email]==2.5.0
-requests==2.31.0 
+requests==2.31.0
+socksio==1.0.0

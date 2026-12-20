@@ -10,6 +10,7 @@ Version: 1.0.0
 
 import asyncio
 import email
+import fcntl
 import html as html_lib
 import hashlib
 import hmac
@@ -22,12 +23,15 @@ import re
 import secrets
 import socket
 import sqlite3
+import ssl
+import tempfile
 import threading
 import time
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
+from contextvars import ContextVar
 from queue import Empty, Queue
 from typing import Any, AsyncGenerator, List, Optional
 from urllib.parse import quote, urlparse
@@ -40,6 +44,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field
+
+from proxy_pool import (
+    DEFAULT_PROXY_FALLBACK_THRESHOLD,
+    MAX_PROXY_FALLBACK_THRESHOLD,
+    ProxyPoolStore,
+    ProxyValidationError,
+    normalize_email_alias_key,
+    normalize_proxy_url,
+    open_proxied_socket,
+    to_httpx_proxy_url,
+)
 
 
 
@@ -61,6 +76,7 @@ ACCOUNT_HEALTH_FILE = Path(os.getenv("ACCOUNT_HEALTH_FILE", str(DATA_DIR / "acco
 ACCOUNT_CLASSIFICATIONS_FILE = Path(os.getenv("ACCOUNT_CLASSIFICATIONS_FILE", str(DATA_DIR / "account_classifications.json")))
 EMAIL_TAGS_FILE = Path(os.getenv("EMAIL_TAGS_FILE", str(DATA_DIR / "email_tags.json")))
 SITE_SETTINGS_FILE = Path(os.getenv("SITE_SETTINGS_FILE", str(DATA_DIR / "site_settings.json")))
+PROXY_POOL_FILE = Path(os.getenv("PROXY_POOL_FILE", str(DATA_DIR / "proxies.json")))
 ALL_EMAIL_SQLITE_FILE = Path(os.getenv("ALL_EMAIL_SQLITE_FILE", str(DATA_DIR / "all_emails.sqlite3")))
 STATIC_DIR = BASE_DIR / "static"
 HTML_NO_CACHE_HEADERS = {
@@ -117,6 +133,10 @@ ALL_EMAIL_SQLITE_ACCOUNT_TIMEOUT_SECONDS = max(5.0, float(os.getenv("ALL_EMAIL_S
 ALL_EMAIL_SQLITE_AUTO_SYNC_DEFAULT_ENABLED = True
 ALL_EMAIL_SQLITE_AUTO_SYNC_DEFAULT_INTERVAL_MINUTES = 30
 ALL_EMAIL_SQLITE_RETENTION_DEFAULT_DAYS = 30
+KEEPALIVE_DEFAULT_ENABLED = True
+KEEPALIVE_DEFAULT_INTERVAL_HOURS = 4
+PROXY_PROBE_TIMEOUT_SECONDS = 15.0
+PROXY_FAILURE_HTTP_STATUSES = {407, 502, 503, 504}
 CLASSIFICATION_KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 EMAIL_ADDRESS_PATTERN = re.compile(r"[A-Z0-9._%+\-']+@[A-Z0-9.\-]+\.[A-Z]{2,}", re.IGNORECASE)
 BUILTIN_CLASSIFICATION_REMARK = "此分类此标签为适配MREGISTER开源项目"
@@ -168,6 +188,30 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# 代理池统一由主进程维护；每次操作即时落盘，重启后账号绑定和探测结果都不会丢失。
+proxy_pool_store = ProxyPoolStore(PROXY_POOL_FILE)
+account_proxy_lock = threading.RLock()
+account_registration_lock = asyncio.Lock()
+proxy_binding_reservations: dict[str, dict[str, Any]] = {}
+PROXY_BINDING_RESERVATION_SECONDS = 15 * 60
+keepalive_wakeup_event = asyncio.Event()
+keepalive_task: Optional[asyncio.Task] = None
+# Graph 兼容层：保留既有函数签名，同时把账号代理上下文传递到真实请求实现。
+account_request_context_var: ContextVar[Optional[Any]] = ContextVar(
+    "account_request_context",
+    default=None,
+)
+
+
+@contextmanager
+def account_request_context(credentials: Any):
+    """在调用链中携带账号级代理上下文。"""
+    context_token = account_request_context_var.set(credentials)
+    try:
+        yield
+    finally:
+        account_request_context_var.reset(context_token)
+
 
 # ============================================================================
 # 数据模型 (Pydantic Models)
@@ -182,6 +226,11 @@ class AccountCredentials(BaseModel):
     category_key: Optional[str] = None
     tag_keys: List[str] = Field(default_factory=list)
     tags: List[str] = Field(default_factory=list)
+    proxy_url: Optional[str] = Field(default=None, max_length=512)
+    proxy_group_key: Optional[str] = Field(default=None, max_length=320)
+    token_refreshed_at: Optional[str] = None
+    access_token_expires_at: Optional[str] = None
+    access_token_ttl_seconds: Optional[int] = Field(default=None, ge=0)
 
     class Config:
         schema_extra = {
@@ -192,7 +241,8 @@ class AccountCredentials(BaseModel):
                 "auth_method": "imap",
                 "category_key": "sales",
                 "tag_keys": ["registered_openai", "vip"],
-                "tags": ["registered_openai", "vip"]
+                "tags": ["registered_openai", "vip"],
+                "proxy_url": "socks5h://user:pass@127.0.0.1:1080"
             }
         }
 
@@ -366,6 +416,12 @@ class AccountInfo(BaseModel):
     health_score: int = 0
     health_summary: str = "未检查"
     health_checked_at: Optional[str] = None
+    proxy_url: Optional[str] = None
+    proxy_exit_ip: Optional[str] = None
+    proxy_country: Optional[str] = None
+    token_expires_at: Optional[str] = None
+    token_ttl_seconds: Optional[int] = None
+    token_refreshed_at: Optional[str] = None
 
 
 class AccountCredentialFormatsResponse(BaseModel):
@@ -488,174 +544,216 @@ class SiteSettingsPayload(BaseModel):
     all_email_sqlite_retention_days: int = Field(default=30, ge=1, le=3650)
     network_proxy_enabled: bool = Field(default=False)
     network_proxy_url: Optional[str] = Field(default=None, max_length=512)
+    proxy_fallback_enabled: bool = Field(default=True)
+    proxy_fallback_threshold: int = Field(
+        default=DEFAULT_PROXY_FALLBACK_THRESHOLD,
+        ge=1,
+        le=MAX_PROXY_FALLBACK_THRESHOLD,
+    )
+    keepalive_enabled: bool = Field(default=KEEPALIVE_DEFAULT_ENABLED)
+    keepalive_interval_hours: int = Field(default=KEEPALIVE_DEFAULT_INTERVAL_HOURS, ge=1, le=168)
+
+
+class ProxyPoolAddRequest(BaseModel):
+    """单个代理新增请求。"""
+    url: str = Field(min_length=1, max_length=512)
+    label: Optional[str] = Field(default=None, max_length=120)
+    country_override: Optional[str] = Field(default=None, max_length=8)
+
+
+class ProxyPoolBulkAddRequest(BaseModel):
+    """批量代理文本，每行支持 URL 或 URL----备注----国家码。"""
+    text: str = Field(min_length=1, max_length=50000)
+
+
+class ProxyPoolUpdateRequest(BaseModel):
+    """代理维护请求。"""
+    id: str = Field(min_length=1, max_length=64)
+    url: str = Field(min_length=1, max_length=512)
+    label: Optional[str] = Field(default=None, max_length=120)
+    country_override: Optional[str] = Field(default=None, max_length=8)
+    enabled: bool = True
+
+
+class ProxyPoolIdRequest(BaseModel):
+    """按代理 ID 执行探测、删除或启停。"""
+    id: str = Field(min_length=1, max_length=64)
+
+
+class ProxyPoolToggleRequest(ProxyPoolIdRequest):
+    """代理启停请求。"""
+    enabled: bool = True
+
+
+class ProxyFallbackSettingsPayload(BaseModel):
+    """代理不可用时同国家回退设置。"""
+    enabled: bool = Field(default=True)
+    threshold: int = Field(default=DEFAULT_PROXY_FALLBACK_THRESHOLD, ge=1, le=MAX_PROXY_FALLBACK_THRESHOLD)
+
 
 # ============================================================================
 # IMAP连接池管理
 # ============================================================================
 
-class IMAPConnectionPool:
-    """
-    IMAP连接池管理器
+class ProxiedIMAP4SSL(imaplib.IMAP4_SSL):
+    """通过账号级代理建立 SSL IMAP 连接。"""
 
-    提供连接复用、自动重连、连接状态监控等功能
-    优化IMAP连接性能，减少连接建立开销
-    """
+    def __init__(self, host: str, port: int, proxy_url: str, timeout: float):
+        self.account_proxy_url = proxy_url
+        self.proxy_timeout = timeout
+        super().__init__(host, port, ssl_context=ssl.create_default_context())
+
+    def _create_socket(self, timeout):
+        # 每个邮箱连接都独立建立代理隧道，禁止把代理 socket 或 IMAP 对象跨账号复用。
+        raw_socket = open_proxied_socket(
+            self.account_proxy_url,
+            self.host,
+            self.port,
+            self.proxy_timeout,
+        )
+        raw_socket.settimeout(self.proxy_timeout)
+        return self.ssl_context.wrap_socket(raw_socket, server_hostname=self.host)
+
+
+class IMAPConnectionPool:
+    """按邮箱和账号代理隔离的 IMAP 连接池。"""
 
     def __init__(self, max_connections: int = MAX_CONNECTIONS):
-        """
-        初始化连接池
-
-        Args:
-            max_connections: 每个邮箱的最大连接数
-        """
         self.max_connections = max_connections
-        self.connections = {}  # {email: Queue of connections}
-        self.connection_count = {}  # {email: active connection count}
-        self.lock = threading.Lock()
-        logger.info(f"Initialized IMAP connection pool with max_connections={max_connections}")
+        self.connections: dict[tuple[str, str], Queue] = {}
+        self.connection_count: dict[tuple[str, str], int] = {}
+        self.lock = threading.RLock()
+        logger.info("Initialized IMAP connection pool with max_connections=%s", max_connections)
 
-    def _create_connection(self, email: str, access_token: str) -> imaplib.IMAP4_SSL:
-        """
-        创建新的IMAP连接
+    def _create_connection(
+        self,
+        email: str,
+        access_token: str,
+        proxy_url: str,
+    ) -> imaplib.IMAP4_SSL:
+        """创建连接；仅在代理隧道失败时触发同国家代理回退。"""
+        if not proxy_url:
+            raise RuntimeError("账户未配置代理，已阻止 IMAP 直连")
 
-        Args:
-            email: 邮箱地址
-            access_token: OAuth2访问令牌
+        current_proxy = proxy_url
+        last_error: Exception | None = None
+        for _attempt in range(2):
+            try:
+                imap_client = ProxiedIMAP4SSL(
+                    IMAP_SERVER,
+                    IMAP_PORT,
+                    current_proxy,
+                    CONNECTION_TIMEOUT,
+                )
+                imap_client.sock.settimeout(CONNECTION_TIMEOUT)
+            except Exception as exc:
+                last_error = exc
+                fallback_proxy = handle_account_proxy_failure_sync(
+                    email,
+                    current_proxy,
+                    str(exc),
+                )
+                if fallback_proxy and fallback_proxy != current_proxy:
+                    current_proxy = fallback_proxy
+                    continue
+                raise
 
-        Returns:
-            IMAP4_SSL: 已认证的IMAP连接
+            try:
+                auth_string = f"user={email}\x01auth=Bearer {access_token}\x01\x01".encode("utf-8")
+                imap_client.authenticate("XOAUTH2", lambda _: auth_string)
+                imap_client.account_proxy_url = current_proxy
+                proxy_pool_store.record_success(current_proxy)
+                logger.info("Successfully created proxied IMAP connection for %s", email)
+                return imap_client
+            except Exception:
+                try:
+                    imap_client.logout()
+                except Exception:
+                    pass
+                raise
 
-        Raises:
-            Exception: 连接创建失败
-        """
-        try:
-            # 设置全局socket超时
-            socket.setdefaulttimeout(SOCKET_TIMEOUT)
+        raise last_error or RuntimeError("IMAP 代理连接失败")
 
-            # 创建SSL IMAP连接
-            imap_client = imaplib.IMAP4_SSL(IMAP_SERVER, IMAP_PORT)
+    def get_connection(self, email: str, access_token: str, proxy_url: str) -> imaplib.IMAP4_SSL:
+        """获取连接；同一邮箱切换代理后不会复用旧出口连接。"""
+        if not proxy_url:
+            raise RuntimeError("账户未配置代理，已阻止 IMAP 直连")
 
-            # 设置连接超时
-            imap_client.sock.settimeout(CONNECTION_TIMEOUT)
-
-            # XOAUTH2认证
-            auth_string = f"user={email}\x01auth=Bearer {access_token}\x01\x01".encode('utf-8')
-            imap_client.authenticate('XOAUTH2', lambda _: auth_string)
-
-            logger.info(f"Successfully created IMAP connection for {email}")
-            return imap_client
-
-        except Exception as e:
-            logger.error(f"Failed to create IMAP connection for {email}: {e}")
-            raise
-
-    def get_connection(self, email: str, access_token: str) -> imaplib.IMAP4_SSL:
-        """
-        获取IMAP连接（从池中复用或创建新连接）
-
-        Args:
-            email: 邮箱地址
-            access_token: OAuth2访问令牌
-
-        Returns:
-            IMAP4_SSL: 可用的IMAP连接
-
-        Raises:
-            Exception: 无法获取连接
-        """
+        initial_key = (email, proxy_url)
         with self.lock:
-            # 初始化邮箱的连接池
-            if email not in self.connections:
-                self.connections[email] = Queue(maxsize=self.max_connections)
-                self.connection_count[email] = 0
+            self.connections.setdefault(initial_key, Queue(maxsize=self.max_connections))
+            self.connection_count.setdefault(initial_key, 0)
+            connection_queue = self.connections[initial_key]
 
-            connection_queue = self.connections[email]
-
-            # 尝试从池中获取现有连接
             try:
                 connection = connection_queue.get_nowait()
-                # 测试连接有效性
                 try:
                     connection.noop()
-                    logger.debug(f"Reused existing IMAP connection for {email}")
+                    logger.debug("Reused existing IMAP connection for %s", email)
                     return connection
                 except Exception:
-                    # 连接已失效，需要创建新连接
-                    logger.debug(f"Existing connection invalid for {email}, creating new one")
-                    self.connection_count[email] -= 1
+                    self.connection_count[initial_key] = max(
+                        0,
+                        self.connection_count.get(initial_key, 0) - 1,
+                    )
             except Empty:
-                # 池中没有可用连接
                 pass
 
-            # 检查是否可以创建新连接
-            if self.connection_count[email] < self.max_connections:
-                connection = self._create_connection(email, access_token)
-                self.connection_count[email] += 1
+            if self.connection_count[initial_key] < self.max_connections:
+                connection = self._create_connection(email, access_token, proxy_url)
+                effective_proxy = str(getattr(connection, "account_proxy_url", proxy_url))
+                effective_key = (email, effective_proxy)
+                self.connections.setdefault(effective_key, Queue(maxsize=self.max_connections))
+                self.connection_count[effective_key] = self.connection_count.get(effective_key, 0) + 1
                 return connection
-            else:
-                # 达到最大连接数，等待可用连接
-                logger.warning(f"Max connections ({self.max_connections}) reached for {email}, waiting...")
-                try:
-                    return connection_queue.get(timeout=30)
-                except Exception as e:
-                    logger.error(f"Timeout waiting for connection for {email}: {e}")
-                    raise
 
-    def return_connection(self, email: str, connection: imaplib.IMAP4_SSL) -> None:
-        """
-        归还连接到池中
+            logger.warning("Max IMAP connections reached for %s via current proxy", email)
+            try:
+                return connection_queue.get(timeout=30)
+            except Exception as exc:
+                logger.error("Timeout waiting for IMAP connection for %s: %s", email, exc)
+                raise
 
-        Args:
-            email: 邮箱地址
-            connection: 要归还的IMAP连接
-        """
-        if email not in self.connections:
-            logger.warning(f"Attempting to return connection for unknown email: {email}")
+    def return_connection(self, email: str, connection: imaplib.IMAP4_SSL, proxy_url: str | None = None) -> None:
+        """把有效连接归还到对应邮箱和代理的队列。"""
+        effective_proxy = str(getattr(connection, "account_proxy_url", proxy_url or ""))
+        key = (email, effective_proxy)
+        if key not in self.connections:
+            logger.warning("Attempting to return connection for unknown proxy binding: %s", key)
             return
 
         try:
-            # 测试连接状态
             connection.noop()
-            # 连接有效，归还到池中
-            self.connections[email].put_nowait(connection)
-            logger.debug(f"Successfully returned IMAP connection for {email}")
-        except Exception as e:
-            # 连接已失效，减少计数并丢弃
+            self.connections[key].put_nowait(connection)
+            logger.debug("Successfully returned IMAP connection for %s", email)
+        except Exception as exc:
             with self.lock:
-                if email in self.connection_count:
-                    self.connection_count[email] = max(0, self.connection_count[email] - 1)
-            logger.debug(f"Discarded invalid connection for {email}: {e}")
+                self.connection_count[key] = max(0, self.connection_count.get(key, 0) - 1)
+            logger.debug("Discarded invalid connection for %s: %s", email, exc)
 
-    def close_all_connections(self, email: str = None) -> None:
-        """
-        关闭所有连接
-
-        Args:
-            email: 指定邮箱地址，如果为None则关闭所有邮箱的连接
-        """
+    def close_all_connections(self, email: str | None = None) -> None:
+        """关闭指定邮箱或全部邮箱的连接，键同时包含邮箱和代理。"""
         with self.lock:
-            if email:
-                # 关闭指定邮箱的所有连接
-                if email in self.connections:
-                    closed_count = 0
-                    while not self.connections[email].empty():
-                        try:
-                            conn = self.connections[email].get_nowait()
-                            conn.logout()
-                            closed_count += 1
-                        except Exception as e:
-                            logger.debug(f"Error closing connection: {e}")
-
-                    self.connection_count[email] = 0
-                    logger.info(f"Closed {closed_count} connections for {email}")
-            else:
-                # 关闭所有邮箱的连接
-                total_closed = 0
-                for email_key in list(self.connections.keys()):
-                    count_before = self.connection_count.get(email_key, 0)
-                    self.close_all_connections(email_key)
-                    total_closed += count_before
-                logger.info(f"Closed total {total_closed} connections for all accounts")
+            keys = [
+                key for key in self.connections
+                if email is None or key[0] == email
+            ]
+            total_closed = 0
+            for key in keys:
+                queue = self.connections.get(key)
+                if queue is None:
+                    continue
+                while not queue.empty():
+                    try:
+                        connection = queue.get_nowait()
+                        connection.logout()
+                        total_closed += 1
+                    except Exception as exc:
+                        logger.debug("Error closing IMAP connection: %s", exc)
+                self.connection_count[key] = 0
+                self.connections.pop(key, None)
+                self.connection_count.pop(key, None)
+            logger.info("Closed %s IMAP connections%s", total_closed, f" for {email}" if email else "")
 
 # ============================================================================
 # 全局实例和缓存管理
@@ -943,6 +1041,12 @@ def validate_catalog_references(category_key: str | None, tag_keys: list[str], c
 
 
 def build_account_credentials_from_data(email_id: str, account_data: dict[str, Any]) -> AccountCredentials:
+    proxy_url = str(account_data.get("proxy_url") or "").strip()
+    if proxy_url:
+        try:
+            proxy_url = normalize_proxy_url(proxy_url)
+        except ProxyValidationError:
+            proxy_url = ""
     return AccountCredentials(
         email=email_id,
         refresh_token=str(account_data["refresh_token"]),
@@ -951,6 +1055,11 @@ def build_account_credentials_from_data(email_id: str, account_data: dict[str, A
         category_key=normalize_account_category_key(account_data.get("category_key")),
         tag_keys=normalize_account_tag_keys(account_data.get("tag_keys"), account_data.get("tags", [])),
         tags=normalize_account_tag_keys(account_data.get("tag_keys"), account_data.get("tags", [])),
+        proxy_url=proxy_url or None,
+        proxy_group_key=normalize_email_alias_key(account_data.get("proxy_group_key") or email_id),
+        token_refreshed_at=account_data.get("token_refreshed_at"),
+        access_token_expires_at=account_data.get("access_token_expires_at"),
+        access_token_ttl_seconds=int(account_data.get("access_token_ttl_seconds") or 0) or None,
     )
 
 
@@ -1043,7 +1152,7 @@ def set_email_tag_keys(email_id: str, message_id: str, tag_keys: list[str]) -> N
 
 
 def remove_account_category_references(category_key: str) -> None:
-    with auth_lock:
+    with account_data_mutation():
         accounts = _read_json_file(ACCOUNTS_FILE, {})
         accounts = accounts if isinstance(accounts, dict) else {}
         if not accounts:
@@ -1063,7 +1172,7 @@ def remove_account_category_references(category_key: str) -> None:
 
 
 def remove_tag_references(tag_key: str) -> None:
-    with auth_lock:
+    with account_data_mutation():
         accounts = _read_json_file(ACCOUNTS_FILE, {})
         accounts = accounts if isinstance(accounts, dict) else {}
         if accounts:
@@ -2553,14 +2662,41 @@ async def get_account_credentials(email_id: str) -> AccountCredentials:
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
-async def save_account_credentials(email_id: str, credentials: AccountCredentials) -> None:
-    """保存账户凭证到accounts.json"""
+def normalize_timestamp_sort_value(value: Any) -> datetime:
+    """把可选时间字符串转为可比较的 UTC 时间；非法值视为最早。"""
+    raw_value = str(value or "").strip()
+    if not raw_value:
+        return datetime.min.replace(tzinfo=timezone.utc)
     try:
-        with auth_lock:
+        parsed = datetime.fromisoformat(raw_value.replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+async def save_account_credentials(email_id: str, credentials: AccountCredentials) -> None:
+    """保存账户凭证，并防止较旧的 Token 结果覆盖较新的保活结果。"""
+    try:
+        with account_data_mutation():
             accounts = _read_json_file(ACCOUNTS_FILE, {})
             accounts = accounts if isinstance(accounts, dict) else {}
+            existing = accounts.get(email_id)
+            existing = existing if isinstance(existing, dict) else {}
+            proxy_url = str(getattr(credentials, "proxy_url", "") or "").strip()
+
+            existing_token_time = normalize_timestamp_sort_value(existing.get("token_refreshed_at"))
+            incoming_token_time = normalize_timestamp_sort_value(getattr(credentials, "token_refreshed_at", None))
+            keep_existing_token = bool(existing.get("refresh_token")) and existing_token_time > incoming_token_time
+            refresh_token = existing.get("refresh_token") if keep_existing_token else credentials.refresh_token
+            token_refreshed_at = existing.get("token_refreshed_at") if keep_existing_token else getattr(credentials, "token_refreshed_at", None)
+            access_token_expires_at = existing.get("access_token_expires_at") if keep_existing_token else getattr(credentials, "access_token_expires_at", None)
+            access_token_ttl_seconds = existing.get("access_token_ttl_seconds") if keep_existing_token else getattr(credentials, "access_token_ttl_seconds", None)
+
             accounts[email_id] = {
-                'refresh_token': credentials.refresh_token,
+                **existing,
+                'refresh_token': refresh_token,
                 'client_id': credentials.client_id,
                 'auth_method': normalize_account_auth_method(getattr(credentials, 'auth_method', DEFAULT_ACCOUNT_AUTH_METHOD)),
                 'category_key': normalize_account_category_key(getattr(credentials, 'category_key', None)),
@@ -2568,6 +2704,13 @@ async def save_account_credentials(email_id: str, credentials: AccountCredential
                     getattr(credentials, 'tag_keys', []),
                     getattr(credentials, 'tags', []),
                 ),
+                'proxy_url': normalize_proxy_url(proxy_url) if proxy_url else "",
+                'proxy_group_key': normalize_email_alias_key(
+                    getattr(credentials, 'proxy_group_key', None) or email_id
+                ),
+                'token_refreshed_at': token_refreshed_at,
+                'access_token_expires_at': access_token_expires_at,
+                'access_token_ttl_seconds': access_token_ttl_seconds,
             }
             _write_json_file(ACCOUNTS_FILE, accounts)
         clear_all_email_query_cache()
@@ -2603,6 +2746,10 @@ async def get_all_accounts(
         health_data = load_account_health_data().get("accounts", {})
         catalog = load_account_classifications_data()
         available_email_domains: set[str] = set()
+        proxy_entries_by_url = {
+            str(entry.get("url") or ""): entry
+            for entry in proxy_pool_store.list()
+        }
 
         all_accounts = []
         for email_id, account_info in accounts_data.items():
@@ -2621,6 +2768,9 @@ async def get_all_accounts(
             normalized_tag_keys = normalize_account_tag_keys(account_info.get("tag_keys"), account_info.get("tags", []))
             category_option = resolve_category_option(normalized_category_key, catalog)
             tag_options = resolve_tag_options(normalized_tag_keys, catalog)
+            proxy_url = str(account_info.get("proxy_url") or "").strip()
+            proxy_entry = proxy_entries_by_url.get(proxy_url, {})
+            proxy_country, _proxy_country_code = get_effective_proxy_country(proxy_entry)
 
             account = AccountInfo(
                 email_id=email_id,
@@ -2635,6 +2785,12 @@ async def get_all_accounts(
                 health_score=max(0, min(int(health_record.get("score", 0) or 0), 100)),
                 health_summary=str(health_record.get("summary") or "未检查"),
                 health_checked_at=health_record.get("checked_at"),
+                proxy_url=proxy_url or None,
+                proxy_exit_ip=str(proxy_entry.get("exit_ip") or "").strip() or None,
+                proxy_country=proxy_country or None,
+                token_expires_at=account_info.get("access_token_expires_at"),
+                token_ttl_seconds=int(account_info.get("access_token_ttl_seconds") or 0) or None,
+                token_refreshed_at=account_info.get("token_refreshed_at"),
             )
             all_accounts.append(account)
 
@@ -2758,6 +2914,20 @@ account_health_check_state: dict[str, Any] = {
 }
 
 
+@contextmanager
+def account_data_mutation():
+    """串行化账户文件的完整读改写，避免代理回退或保活覆盖并发更新。"""
+    with account_proxy_lock:
+        lock_path = Path(f"{ACCOUNTS_FILE}.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def _read_json_file(path: Path, default: dict[str, Any]) -> dict[str, Any]:
     if not path.exists():
         return json.loads(json.dumps(default))
@@ -2770,9 +2940,24 @@ def _read_json_file(path: Path, default: dict[str, Any]) -> dict[str, Any]:
 
 
 def _write_json_file(path: Path, payload: dict[str, Any]) -> None:
+    """通过临时文件原子替换 JSON，避免并发读取看到半个文件。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
+    existing_mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    file_descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    try:
+        with os.fdopen(file_descriptor, "w", encoding="utf-8") as temporary_file:
+            json.dump(payload, temporary_file, indent=2, ensure_ascii=False)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.chmod(temporary_name, existing_mode)
+        os.replace(temporary_name, path)
+    finally:
+        if os.path.exists(temporary_name):
+            os.unlink(temporary_name)
 
 
 def load_auth_settings() -> dict[str, Any]:
@@ -2962,6 +3147,10 @@ def get_default_site_settings() -> dict[str, Any]:
         "all_email_sqlite_retention_days": ALL_EMAIL_SQLITE_RETENTION_DEFAULT_DAYS,
         "network_proxy_enabled": False,
         "network_proxy_url": "",
+        "proxy_fallback_enabled": True,
+        "proxy_fallback_threshold": DEFAULT_PROXY_FALLBACK_THRESHOLD,
+        "keepalive_enabled": KEEPALIVE_DEFAULT_ENABLED,
+        "keepalive_interval_hours": KEEPALIVE_DEFAULT_INTERVAL_HOURS,
         "updated_at": None,
     }
 
@@ -3145,6 +3334,23 @@ def load_site_settings() -> dict[str, Any]:
             ),
             "network_proxy_enabled": bool(data.get("network_proxy_enabled", False)),
             "network_proxy_url": str(data.get("network_proxy_url") or "").strip()[:512],
+            "proxy_fallback_enabled": bool(data.get(
+                "proxy_fallback_enabled",
+                defaults["proxy_fallback_enabled"],
+            )),
+            "proxy_fallback_threshold": normalize_int_setting(
+                data.get("proxy_fallback_threshold"),
+                defaults["proxy_fallback_threshold"],
+                1,
+                MAX_PROXY_FALLBACK_THRESHOLD,
+            ),
+            "keepalive_enabled": bool(data.get("keepalive_enabled", defaults["keepalive_enabled"])),
+            "keepalive_interval_hours": normalize_int_setting(
+                data.get("keepalive_interval_hours"),
+                defaults["keepalive_interval_hours"],
+                1,
+                168,
+            ),
             "updated_at": data.get("updated_at"),
         }
 
@@ -3208,6 +3414,20 @@ def save_site_settings(settings: dict[str, Any]) -> dict[str, Any]:
         # 出站网络代理：enabled 为总开关，关闭时即使配置了地址也不生效
         "network_proxy_enabled": bool(settings.get("network_proxy_enabled", False)),
         "network_proxy_url": str(settings.get("network_proxy_url") or "").strip()[:512],
+        "proxy_fallback_enabled": bool(settings.get("proxy_fallback_enabled", True)),
+        "proxy_fallback_threshold": normalize_int_setting(
+            settings.get("proxy_fallback_threshold"),
+            DEFAULT_PROXY_FALLBACK_THRESHOLD,
+            1,
+            MAX_PROXY_FALLBACK_THRESHOLD,
+        ),
+        "keepalive_enabled": bool(settings.get("keepalive_enabled", KEEPALIVE_DEFAULT_ENABLED)),
+        "keepalive_interval_hours": normalize_int_setting(
+            settings.get("keepalive_interval_hours"),
+            KEEPALIVE_DEFAULT_INTERVAL_HOURS,
+            1,
+            168,
+        ),
         "updated_at": datetime.utcnow().isoformat(),
     }
     if not payload["share_domain"]:
@@ -3223,6 +3443,8 @@ def save_site_settings(settings: dict[str, Any]) -> dict[str, Any]:
 
     with auth_lock:
         _write_json_file(SITE_SETTINGS_FILE, payload)
+    # 保活周期修改后立即唤醒调度器重新计算，无需重启服务。
+    keepalive_wakeup_event.set()
     return payload
 
 
@@ -3232,6 +3454,704 @@ def get_network_proxy_url(settings: Optional[dict[str, Any]] = None) -> str:
     if not source.get("network_proxy_enabled"):
         return ""
     return str(source.get("network_proxy_url") or "").strip()
+
+
+def get_proxy_fallback_settings(settings: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """读取代理失败回退配置；旧设置文件自动获得默认值。"""
+    source = settings if isinstance(settings, dict) and "proxy_fallback_threshold" in settings else load_site_settings()
+    return {
+        "enabled": bool(source.get("proxy_fallback_enabled", True)),
+        "threshold": normalize_int_setting(
+            source.get("proxy_fallback_threshold"),
+            DEFAULT_PROXY_FALLBACK_THRESHOLD,
+            1,
+            MAX_PROXY_FALLBACK_THRESHOLD,
+        ),
+    }
+
+
+def get_keepalive_settings(settings: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """读取账号 Token 保活配置。"""
+    source = settings if isinstance(settings, dict) and "keepalive_interval_hours" in settings else load_site_settings()
+    return {
+        "enabled": bool(source.get("keepalive_enabled", KEEPALIVE_DEFAULT_ENABLED)),
+        "interval_hours": normalize_int_setting(
+            source.get("keepalive_interval_hours"),
+            KEEPALIVE_DEFAULT_INTERVAL_HOURS,
+            1,
+            168,
+        ),
+    }
+
+
+def get_effective_proxy_country(entry: dict[str, Any]) -> tuple[str, str]:
+    """代理手动指定国家优先，否则使用最近一次探测结果。"""
+    override = str(entry.get("country_override") or "").strip().upper()
+    if override:
+        country_code = override if len(override) == 2 else str(entry.get("country_code") or "").strip().upper()
+        return str(entry.get("country") or "").strip() or override, country_code
+    return (
+        str(entry.get("country") or "").strip(),
+        str(entry.get("country_code") or "").strip().upper(),
+    )
+
+
+def build_proxy_usage_map(accounts_data: dict[str, Any] | None = None) -> dict[str, list[str]]:
+    """实时构建代理到邮箱列表的反查关系，避免缓存造成归属错误。"""
+    source = accounts_data if isinstance(accounts_data, dict) else load_accounts_data()
+    usage: dict[str, list[str]] = {}
+    for email_id, account_data in source.items():
+        if not isinstance(account_data, dict):
+            continue
+        proxy_url = str(account_data.get("proxy_url") or "").strip()
+        if proxy_url:
+            usage.setdefault(proxy_url, []).append(str(email_id))
+    for emails in usage.values():
+        emails.sort()
+    return usage
+
+
+def build_proxy_pool_payload() -> dict[str, Any]:
+    """返回代理池页面所需的代理、设置和账号占用情况。"""
+    accounts_data = load_accounts_data()
+    usage = build_proxy_usage_map(accounts_data)
+    entries: list[dict[str, Any]] = []
+    for entry in proxy_pool_store.list():
+        country, country_code = get_effective_proxy_country(entry)
+        entries.append({
+            **entry,
+            "effective_country": country,
+            "effective_country_code": country_code,
+            "used_by": usage.get(str(entry.get("url") or ""), []),
+        })
+
+    entries.sort(key=lambda item: (
+        0 if item.get("enabled") else 1,
+        float(item.get("latency_ms") or 0) if item.get("latency_ms") else float("inf"),
+        str(item.get("exit_ip") or ""),
+        str(item.get("url") or ""),
+    ))
+    fallback_settings = get_proxy_fallback_settings()
+    return {
+        "proxies": entries,
+        "count": len(entries),
+        "enabled_count": sum(1 for item in entries if item.get("enabled")),
+        "assigned_count": sum(1 for email_ids in usage.values() if email_ids),
+        "fallback_enabled": fallback_settings["enabled"],
+        "fallback_threshold": fallback_settings["threshold"],
+    }
+
+
+def find_same_group_proxy(
+    email_id: str,
+    accounts_data: dict[str, Any] | None = None,
+) -> str:
+    """变种邮箱必须继承同一绑定组已经保存的代理。"""
+    source = accounts_data if isinstance(accounts_data, dict) else load_accounts_data()
+    group_key = normalize_email_alias_key(email_id)
+    for existing_email, account_data in source.items():
+        if not isinstance(account_data, dict):
+            continue
+        existing_group = normalize_email_alias_key(account_data.get("proxy_group_key") or existing_email)
+        if existing_group == group_key:
+            proxy_url = str(account_data.get("proxy_url") or "").strip()
+            if proxy_url:
+                return proxy_url
+    return ""
+
+
+def _group_usage(accounts_data: dict[str, Any]) -> tuple[set[str], set[str], dict[str, str]]:
+    """汇总当前每个邮箱组独占的代理 URL 与出口 IP。"""
+    proxy_by_group: dict[str, str] = {}
+    for email_id, account_data in accounts_data.items():
+        if not isinstance(account_data, dict):
+            continue
+        proxy_url = str(account_data.get("proxy_url") or "").strip()
+        if not proxy_url:
+            continue
+        group = normalize_email_alias_key(account_data.get("proxy_group_key") or email_id)
+        proxy_by_group[group] = proxy_url
+
+    used_urls: set[str] = set(proxy_by_group.values())
+    used_ips: set[str] = set()
+    for proxy_url in used_urls:
+        entry = proxy_pool_store.get_by_url(proxy_url)
+        exit_ip = str((entry or {}).get("exit_ip") or "").strip()
+        if exit_ip:
+            used_ips.add(exit_ip)
+    return used_urls, used_ips, proxy_by_group
+
+
+def get_active_proxy_reservations(exclude_email: str = "") -> list[dict[str, Any]]:
+    """返回未过期的代理预留，供唯一性检查与分配共同使用。"""
+    now = time.time()
+    target_email = str(exclude_email or "").strip().lower()
+    with account_proxy_lock:
+        for email_id, reservation in list(proxy_binding_reservations.items()):
+            if float(reservation.get("expires_at") or 0) <= now:
+                proxy_binding_reservations.pop(email_id, None)
+        return [
+            dict(reservation)
+            for email_id, reservation in proxy_binding_reservations.items()
+            if email_id.lower() != target_email
+        ]
+
+
+def reserve_proxy_binding(email_id: str, proxy_url: str) -> str:
+    """在校验网络前预留代理 URL 和出口 IP，防止并发请求拿到同一出口。"""
+    normalized = normalize_proxy_url(proxy_url)
+    with account_proxy_lock:
+        ensure_proxy_binding_is_unique(email_id, normalized)
+        entry = proxy_pool_store.get_by_url(normalized) or {}
+        reservation_token = secrets.token_urlsafe(16)
+        proxy_binding_reservations[str(email_id).strip().lower()] = {
+            "email_id": str(email_id),
+            "group_key": normalize_email_alias_key(email_id),
+            "url": normalized,
+            "exit_ip": str(entry.get("exit_ip") or "").strip(),
+            "token": reservation_token,
+            "expires_at": time.time() + PROXY_BINDING_RESERVATION_SECONDS,
+        }
+        return reservation_token
+
+
+def release_proxy_binding(email_id: str, reservation_token: str) -> None:
+    """释放注册期间预留的代理绑定。"""
+    if not reservation_token:
+        return
+    normalized_email = str(email_id or "").strip().lower()
+    with account_proxy_lock:
+        reservation = proxy_binding_reservations.get(normalized_email)
+        if reservation and reservation.get("token") == reservation_token:
+            proxy_binding_reservations.pop(normalized_email, None)
+
+
+def ensure_proxy_binding_is_unique(
+    email_id: str,
+    proxy_url: str,
+    accounts_data: dict[str, Any] | None = None,
+) -> None:
+    """同一绑定组可共享代理，不同邮箱组不得共享代理 URL 或出口 IP。"""
+    normalized = normalize_proxy_url(proxy_url)
+    source = accounts_data if isinstance(accounts_data, dict) else load_accounts_data()
+    target_group = normalize_email_alias_key(email_id)
+    entry = proxy_pool_store.get_by_url(normalized) or {}
+    target_ip = str(entry.get("exit_ip") or "").strip()
+
+    for reservation in get_active_proxy_reservations(exclude_email=email_id):
+        if reservation.get("group_key") == target_group:
+            if str(reservation.get("url") or "") != normalized:
+                raise HTTPException(status_code=409, detail="同一邮箱的变种邮箱必须使用同一个代理")
+            continue
+        if str(reservation.get("url") or "") == normalized:
+            raise HTTPException(status_code=409, detail="该代理正在被其他邮箱注册预留")
+        reserved_ip = str(reservation.get("exit_ip") or "").strip()
+        if target_ip and reserved_ip and target_ip == reserved_ip:
+            raise HTTPException(status_code=409, detail=f"该出口 IP {target_ip} 正在被其他邮箱注册预留")
+
+    for existing_email, account_data in source.items():
+        if not isinstance(account_data, dict):
+            continue
+        existing_proxy = str(account_data.get("proxy_url") or "").strip()
+        if not existing_proxy:
+            continue
+        existing_group = normalize_email_alias_key(account_data.get("proxy_group_key") or existing_email)
+        if existing_group == target_group:
+            if str(existing_email).strip().lower() == str(email_id).strip().lower():
+                continue
+            if normalize_proxy_url(existing_proxy) != normalized:
+                raise HTTPException(
+                    status_code=409,
+                    detail="同一邮箱的变种邮箱必须使用同一个代理",
+                )
+            continue
+        if normalize_proxy_url(existing_proxy) == normalized:
+            raise HTTPException(status_code=409, detail=f"该代理已被 {existing_email} 的邮箱组占用")
+        existing_entry = proxy_pool_store.get_by_url(existing_proxy) or {}
+        target_ips = {
+            str(entry.get(field) or "").strip()
+            for field in ("exit_ip", "previous_exit_ip")
+            if str(entry.get(field) or "").strip()
+        }
+        existing_ips = {
+            str(existing_entry.get(field) or "").strip()
+            for field in ("exit_ip", "previous_exit_ip")
+            if str(existing_entry.get(field) or "").strip()
+        }
+        duplicate_ip = next(iter(target_ips & existing_ips), "")
+        if duplicate_ip:
+            raise HTTPException(status_code=409, detail=f"该出口 IP {duplicate_ip} 已被 {existing_email} 的邮箱组占用")
+
+
+def select_available_proxy(
+    email_id: str,
+    accounts_data: dict[str, Any] | None = None,
+    exclude_url: str = "",
+    country_code: str = "",
+) -> dict[str, Any] | None:
+    """按延迟、出口 IP 排序选择唯一代理，同国家回退可附加国家约束。"""
+    source = accounts_data if isinstance(accounts_data, dict) else load_accounts_data()
+    target_group = normalize_email_alias_key(email_id)
+    used_urls: set[str] = set()
+    used_ips: set[str] = set()
+    for existing_email, account_data in source.items():
+        if not isinstance(account_data, dict) or not account_data.get("proxy_url"):
+            continue
+        existing_group = normalize_email_alias_key(account_data.get("proxy_group_key") or existing_email)
+        if existing_group == target_group:
+            continue
+        used_url = str(account_data.get("proxy_url") or "").strip()
+        used_urls.add(used_url)
+        used_entry = proxy_pool_store.get_by_url(used_url) or {}
+        for ip_field in ("exit_ip", "previous_exit_ip"):
+            used_ip = str(used_entry.get(ip_field) or "").strip()
+            if used_ip:
+                used_ips.add(used_ip)
+    for reservation in get_active_proxy_reservations(exclude_email=email_id):
+        if reservation.get("group_key") == target_group:
+            continue
+        reserved_url = str(reservation.get("url") or "").strip()
+        if reserved_url:
+            used_urls.add(reserved_url)
+        reserved_ip = str(reservation.get("exit_ip") or "").strip()
+        if reserved_ip:
+            used_ips.add(reserved_ip)
+    fallback_threshold = get_proxy_fallback_settings()["threshold"]
+    normalized_exclude = normalize_proxy_url(exclude_url) if exclude_url else ""
+    candidates: list[dict[str, Any]] = []
+
+    for entry in proxy_pool_store.list():
+        if not entry.get("enabled"):
+            continue
+        if int(entry.get("failure_count") or 0) >= fallback_threshold:
+            continue
+        url = str(entry.get("url") or "")
+        if url == normalized_exclude or url in used_urls:
+            continue
+        exit_ip = str(entry.get("exit_ip") or "").strip()
+        if not exit_ip or exit_ip in used_ips:
+            continue
+        _country, effective_code = get_effective_proxy_country(entry)
+        if country_code and effective_code != country_code.upper():
+            continue
+        candidates.append(entry)
+
+    candidates.sort(key=lambda item: (
+        float(item.get("latency_ms") or 0) if item.get("latency_ms") else float("inf"),
+        str(item.get("exit_ip") or ""),
+        str(item.get("url") or ""),
+    ))
+    return dict(candidates[0]) if candidates else None
+
+
+async def resolve_ip_country(exit_ip: str) -> tuple[str, str]:
+    """通过公共 GeoIP 服务查询出口国家；查询失败只影响展示，不伪造结果。"""
+    if not exit_ip:
+        return "", ""
+    endpoints = [
+        (f"https://ipwho.is/{quote(exit_ip, safe='')}", "country", "country_code"),
+        (f"https://ipapi.co/{quote(exit_ip, safe='')}/json/", "country_name", "country_code"),
+    ]
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+        for url, country_field, code_field in endpoints:
+            try:
+                response = await client.get(url)
+                response.raise_for_status()
+                payload = response.json()
+                if payload.get("success") is False:
+                    continue
+                country = str(payload.get(country_field) or "").strip()
+                country_code = str(payload.get(code_field) or "").strip().upper()
+                if country or country_code:
+                    return country, country_code
+            except (httpx.HTTPError, ValueError):
+                continue
+    return "", ""
+
+
+async def probe_proxy_url(proxy_url: str) -> dict[str, Any]:
+    """经代理获取出口 IP、国家与回显请求延迟。"""
+    normalized = normalize_proxy_url(proxy_url)
+    echo_endpoints = [
+        ("https://api.ipify.org?format=json", "ip"),
+        ("https://ip9.com.cn/get", "nested_ip"),
+    ]
+    exit_ip = ""
+    latency_ms = 0
+    last_error = ""
+    try:
+        async with httpx.AsyncClient(timeout=PROXY_PROBE_TIMEOUT_SECONDS, proxies=to_httpx_proxy_url(normalized)) as client:
+            for endpoint, parser_kind in echo_endpoints:
+                started_at = time.perf_counter()
+                try:
+                    response = await client.get(endpoint)
+                    response.raise_for_status()
+                    payload = response.json()
+                    if parser_kind == "nested_ip":
+                        candidate_ip = str((payload.get("data") or {}).get("ip") or "").strip()
+                    else:
+                        candidate_ip = str(payload.get("ip") or "").strip()
+                    if candidate_ip:
+                        exit_ip = candidate_ip
+                        latency_ms = int((time.perf_counter() - started_at) * 1000)
+                        break
+                except (httpx.HTTPError, ValueError, AttributeError) as exc:
+                    last_error = str(exc)
+
+            # 部分代理只允许微软目标，回显失败时仍用真实微软域名验证代理隧道。
+            if not exit_ip:
+                try:
+                    response = await client.get("https://login.microsoftonline.com/")
+                    if response.status_code:
+                        last_error = "代理隧道可用，但出口 IP 回显服务未返回结果"
+                except httpx.HTTPError as exc:
+                    last_error = str(exc)
+    except (httpx.HTTPError, ValueError) as exc:
+        last_error = str(exc)
+
+    country, country_code = await resolve_ip_country(exit_ip)
+    return {
+        "url": normalized,
+        "exit_ip": exit_ip,
+        "country": country,
+        "country_code": country_code,
+        "latency_ms": latency_ms,
+        "error": "" if exit_ip else last_error,
+    }
+
+
+async def probe_and_store_proxy(proxy_url: str) -> dict[str, Any]:
+    """探测代理并把最新观测值保存到池中。"""
+    normalized = normalize_proxy_url(proxy_url)
+    # 探测只更新观测字段；已有条目的备注、国家覆盖和启停状态必须保留。
+    entry = proxy_pool_store.get_by_url(normalized)
+    if entry is None:
+        entry, _created = proxy_pool_store.upsert(normalized)
+    result = await probe_proxy_url(normalized)
+    updated = proxy_pool_store.record_probe(
+        entry["id"],
+        result["exit_ip"],
+        result["country"],
+        result["country_code"],
+        result["latency_ms"],
+        result["error"],
+    ) or entry
+    resolve_proxy_exit_ip_conflicts(normalized, updated)
+    updated = proxy_pool_store.get(entry["id"]) or updated
+    return {
+        **updated,
+        "ok": bool(result["exit_ip"]) and not bool(result["error"]),
+    }
+
+
+async def prepare_requested_account_proxy(email_id: str, requested_proxy_url: str) -> str:
+    """校验手动代理、刷新观测值，并确保不会与其他邮箱组共享出口。"""
+    normalized = normalize_proxy_url(requested_proxy_url)
+    result = await probe_and_store_proxy(normalized)
+    if not result.get("exit_ip"):
+        detail = str(result.get("last_error") or result.get("error") or "无法获取代理出口 IP")
+        raise HTTPException(status_code=400, detail=f"代理不可用：{detail}")
+    ensure_proxy_binding_is_unique(email_id, normalized)
+    return normalized
+
+
+def resolve_proxy_for_account(email_id: str, requested_proxy_url: Optional[str] = None) -> str:
+    """选择账号级代理；已有变种邮箱优先复用原绑定。"""
+    existing_proxy = find_same_group_proxy(email_id)
+    if requested_proxy_url:
+        normalized = normalize_proxy_url(requested_proxy_url)
+        if existing_proxy and normalize_proxy_url(existing_proxy) != normalized:
+            raise HTTPException(status_code=409, detail="同一邮箱的变种邮箱必须使用同一个代理")
+        return normalized
+    if existing_proxy:
+        return normalize_proxy_url(existing_proxy)
+
+    selected = select_available_proxy(email_id)
+    if not selected:
+        raise HTTPException(
+            status_code=400,
+            detail="代理池中没有可分配的唯一出口代理，请先添加并刷新代理，或至少保证一个可用出口",
+        )
+    return str(selected["url"])
+
+
+def assign_missing_account_proxies() -> dict[str, Any]:
+    """为历史账户补齐账号级代理，代理不足时保留未绑定状态并阻止直连。"""
+    assigned: dict[str, str] = {}
+    skipped: list[str] = []
+    with account_data_mutation():
+        accounts_data = load_accounts_data()
+        changed = False
+        for email_id in sorted(str(item) for item in accounts_data):
+            account_data = accounts_data.get(email_id)
+            if not isinstance(account_data, dict):
+                continue
+            current_proxy = str(account_data.get("proxy_url") or "").strip()
+            if current_proxy:
+                continue
+            group_proxy = find_same_group_proxy(email_id, accounts_data)
+            if group_proxy:
+                proxy_url = group_proxy
+            else:
+                selected = select_available_proxy(email_id, accounts_data)
+                if not selected:
+                    skipped.append(email_id)
+                    continue
+                proxy_url = str(selected.get("url") or "")
+            if not proxy_url:
+                skipped.append(email_id)
+                continue
+            account_data["proxy_url"] = proxy_url
+            account_data["proxy_group_key"] = normalize_email_alias_key(
+                account_data.get("proxy_group_key") or email_id
+            )
+            account_data["proxy_assigned_at"] = datetime.utcnow().isoformat()
+            accounts_data[email_id] = account_data
+            assigned[email_id] = proxy_url
+            changed = True
+        if changed:
+            save_accounts_data(accounts_data)
+            clear_all_email_query_cache()
+    if assigned:
+        logger.info("已为 %s 个历史账户补齐账号级代理", len(assigned))
+    if skipped:
+        logger.warning("%s 个历史账户暂时没有唯一可用代理，已保持未绑定并阻止直连", len(skipped))
+    return {
+        "assigned": assigned,
+        "assigned_count": len(assigned),
+        "skipped": skipped,
+        "skipped_count": len(skipped),
+    }
+
+
+def resolve_proxy_exit_ip_conflicts(proxy_url: str, entry: dict[str, Any]) -> list[dict[str, str]]:
+    """探测到出口变化后，若与其它邮箱组冲突，立即把受影响组迁到同国家唯一代理。"""
+    current_exit_ip = str(entry.get("exit_ip") or "").strip()
+    if not current_exit_ip:
+        return []
+    _country, country_code = get_effective_proxy_country(entry)
+    reassigned: list[dict[str, str]] = []
+
+    with account_data_mutation():
+        accounts_data = load_accounts_data()
+        groups_bound_to_proxy = {
+            normalize_email_alias_key(account_data.get("proxy_group_key") or member_email)
+            for member_email, account_data in accounts_data.items()
+            if isinstance(account_data, dict)
+            and str(account_data.get("proxy_url") or "").strip() == proxy_url
+        }
+        if not groups_bound_to_proxy:
+            return []
+
+        changed = False
+        for target_group in groups_bound_to_proxy:
+            conflicting_email = ""
+            for other_email, other_data in accounts_data.items():
+                if not isinstance(other_data, dict):
+                    continue
+                other_group = normalize_email_alias_key(other_data.get("proxy_group_key") or other_email)
+                if other_group == target_group or not other_data.get("proxy_url"):
+                    continue
+                other_url = str(other_data.get("proxy_url") or "").strip()
+                other_entry = proxy_pool_store.get_by_url(other_url) or {}
+                other_ips = {
+                    str(other_entry.get(field) or "").strip()
+                    for field in ("exit_ip", "previous_exit_ip")
+                    if str(other_entry.get(field) or "").strip()
+                }
+                if current_exit_ip in other_ips:
+                    conflicting_email = str(other_email)
+                    break
+            if not conflicting_email:
+                continue
+
+            members = [
+                str(member_email)
+                for member_email, member_data in accounts_data.items()
+                if isinstance(member_data, dict)
+                and normalize_email_alias_key(member_data.get("proxy_group_key") or member_email) == target_group
+            ]
+            representative = members[0] if members else ""
+            if not representative or not country_code:
+                continue
+            fallback_entry = select_available_proxy(
+                representative,
+                accounts_data,
+                exclude_url=proxy_url,
+                country_code=country_code,
+            )
+            if not fallback_entry:
+                logger.warning("代理 %s 的出口 %s 与 %s 冲突，但邮箱组 %s 暂无同国家代理可迁移", proxy_url, current_exit_ip, conflicting_email, target_group)
+                continue
+
+            fallback_url = str(fallback_entry.get("url") or "")
+            fallback_at = datetime.utcnow().isoformat()
+            for member_email in members:
+                member_data = accounts_data.get(member_email)
+                if not isinstance(member_data, dict):
+                    continue
+                member_data["proxy_url"] = fallback_url
+                member_data["proxy_group_key"] = target_group
+                member_data["proxy_fallback_from"] = proxy_url
+                member_data["proxy_fallback_at"] = fallback_at
+                member_data["proxy_conflict_with"] = conflicting_email
+                accounts_data[member_email] = member_data
+            reassigned.append({
+                "group_key": target_group,
+                "from_proxy": proxy_url,
+                "to_proxy": fallback_url,
+                "conflict_with": conflicting_email,
+            })
+            changed = True
+
+        if changed:
+            save_accounts_data(accounts_data)
+
+    for item in reassigned:
+        for member_email, member_data in load_accounts_data().items():
+            if normalize_email_alias_key(member_data.get("proxy_group_key") or member_email) == item["group_key"]:
+                clear_email_cache(str(member_email))
+                imap_pool.close_all_connections(str(member_email))
+    return reassigned
+
+
+def handle_account_proxy_failure_sync(email_id: str, proxy_url: str, error: str = "") -> str:
+    """记录失败，达到阈值后只回退到同国家且未被占用的代理。"""
+    try:
+        failed_entry = proxy_pool_store.record_failure(proxy_url, error)
+    except ProxyValidationError:
+        return ""
+    if not failed_entry:
+        return ""
+
+    fallback_settings = get_proxy_fallback_settings()
+    if not fallback_settings["enabled"]:
+        return ""
+    if int(failed_entry.get("failure_count") or 0) < fallback_settings["threshold"]:
+        return ""
+
+    normalized_failed = normalize_proxy_url(proxy_url)
+    _country, country_code = get_effective_proxy_country(failed_entry)
+    if not country_code:
+        logger.warning("代理 %s 缺少可信国家码，已停止同国家回退以避免跨地区切换", proxy_url)
+        return ""
+
+    target_group = normalize_email_alias_key(email_id)
+    group_members: list[str] = []
+    fallback_url = ""
+    with account_data_mutation():
+        accounts_data = load_accounts_data()
+        account_data = accounts_data.get(email_id)
+        if not isinstance(account_data, dict):
+            return ""
+        current_proxy = str(account_data.get("proxy_url") or "").strip()
+        if current_proxy and normalize_proxy_url(current_proxy) != normalized_failed:
+            return current_proxy
+
+        group_members = [
+            str(member_email)
+            for member_email, member_data in accounts_data.items()
+            if isinstance(member_data, dict)
+            and normalize_email_alias_key(member_data.get("proxy_group_key") or member_email) == target_group
+        ]
+        fallback_entry = select_available_proxy(
+            email_id,
+            accounts_data,
+            exclude_url=normalized_failed,
+            country_code=country_code,
+        )
+        if not fallback_entry:
+            logger.warning("代理 %s 达到失败阈值，但 %s 暂无同国家唯一代理可回退", proxy_url, email_id)
+            return ""
+
+        fallback_url = str(fallback_entry["url"])
+        fallback_at = datetime.utcnow().isoformat()
+        for member_email in group_members:
+            member_data = accounts_data.get(member_email)
+            if not isinstance(member_data, dict):
+                continue
+            member_data["proxy_url"] = fallback_url
+            member_data["proxy_group_key"] = target_group
+            member_data["proxy_fallback_from"] = normalized_failed
+            member_data["proxy_fallback_at"] = fallback_at
+            accounts_data[member_email] = member_data
+        save_accounts_data(accounts_data)
+
+    for member_email in group_members:
+        clear_email_cache(member_email)
+        imap_pool.close_all_connections(member_email)
+    logger.warning(
+        "邮箱组 %s 的代理连续失败 %s 次，已将 %s 个变体从 %s 回退到 %s",
+        target_group,
+        failed_entry.get("failure_count"),
+        len(group_members),
+        proxy_url,
+        fallback_url,
+    )
+    return fallback_url
+
+
+async def handle_account_proxy_failure(email_id: str, proxy_url: str, error: str = "") -> str:
+    """异步请求链路使用的代理失败处理入口。"""
+    return await asyncio.to_thread(handle_account_proxy_failure_sync, email_id, proxy_url, error)
+
+
+async def add_proxy_pool_items(text: str) -> dict[str, Any]:
+    """批量解析代理文本并并发探测，单条失败不终止整批。"""
+    pending_urls: list[str] = []
+    skipped: list[str] = []
+    failed: list[dict[str, str]] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [part.strip() for part in line.split("----")]
+        try:
+            normalized = normalize_proxy_url(parts[0])
+            existing = proxy_pool_store.get_by_url(normalized)
+            if existing:
+                skipped.append(normalized)
+                continue
+            proxy_pool_store.upsert(
+                normalized,
+                parts[1] if len(parts) > 1 else "",
+                parts[2] if len(parts) > 2 else "",
+            )
+        except ProxyValidationError as exc:
+            failed.append({"value": parts[0], "error": str(exc)})
+            continue
+        pending_urls.append(normalized)
+
+    semaphore = asyncio.Semaphore(4)
+
+    async def probe_one(url: str) -> dict[str, Any]:
+        async with semaphore:
+            return await probe_and_store_proxy(url)
+
+    probes = await asyncio.gather(*(probe_one(url) for url in pending_urls), return_exceptions=True)
+    added: list[dict[str, Any]] = []
+    for url, result in zip(pending_urls, probes):
+        if isinstance(result, Exception):
+            failed.append({"value": url, "error": str(result)})
+        else:
+            added.append(result)
+    return {
+        "added": added,
+        "skipped": skipped,
+        "failed": failed,
+        "message": f"新增 {len(added)} 个，跳过 {len(skipped)} 个，失败 {len(failed)} 个",
+    }
+
+
+def require_account_proxy(credentials: AccountCredentials) -> str:
+    """账号出站请求统一从凭证读取代理，绝不回落到站点全局代理。"""
+    proxy_url = str(credentials.proxy_url or "").strip()
+    if not proxy_url:
+        raise HTTPException(status_code=400, detail="账户未配置账号级代理，已阻止直连")
+    try:
+        return normalize_proxy_url(proxy_url)
+    except ProxyValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"账户代理地址非法：{exc}") from exc
 
 
 def get_admin_login_path(settings: Optional[dict[str, Any]] = None) -> str:
@@ -3378,7 +4298,7 @@ async def enforce_turnstile(request: Request, token: str | None, audience: str) 
 
     try:
         # 出站请求统一走站点设置中配置的代理（未配置则直连）
-        async with httpx.AsyncClient(timeout=10.0, proxy=get_network_proxy_url() or None) as client:
+        async with httpx.AsyncClient(timeout=10.0, proxies=to_httpx_proxy_url(get_network_proxy_url()) if get_network_proxy_url() else None) as client:
             response = await client.post(TURNSTILE_VERIFY_URL, data=payload)
             response.raise_for_status()
             verification = response.json()
@@ -4012,14 +4932,48 @@ def make_session_response(
     return response
 
 
-async def get_access_token(credentials: AccountCredentials) -> str:
+def persist_account_token_metadata(
+    credentials: AccountCredentials,
+    token_data: dict[str, Any],
+    proxy_url: str,
+) -> None:
+    """保存轮换后的 refresh_token 与 access token 有效期，供保活和页面判断。"""
+    rotated_refresh_token = str(token_data.get("refresh_token") or "").strip()
+    if rotated_refresh_token:
+        credentials.refresh_token = rotated_refresh_token
+    expires_in = max(0, int(token_data.get("expires_in") or 0))
+    now = datetime.now(timezone.utc)
+    expires_at = (now + timedelta(seconds=expires_in)).isoformat() if expires_in else None
+    credentials.token_refreshed_at = now.isoformat()
+    credentials.access_token_expires_at = expires_at
+    credentials.access_token_ttl_seconds = expires_in
+
+    with account_data_mutation():
+        accounts_data = load_accounts_data()
+        account_data = accounts_data.get(str(credentials.email))
+        if not isinstance(account_data, dict):
+            return
+        if rotated_refresh_token:
+            account_data["refresh_token"] = rotated_refresh_token
+        account_data["access_token_expires_at"] = expires_at
+        account_data["access_token_ttl_seconds"] = expires_in
+        account_data["token_refreshed_at"] = now.isoformat()
+        account_data["token_last_proxy_url"] = proxy_url
+        accounts_data[str(credentials.email)] = account_data
+        save_accounts_data(accounts_data)
+
+
+async def request_access_token_with_proxy(
+    credentials: AccountCredentials,
+    proxy_url: str,
+) -> tuple[str, dict[str, Any], str]:
+    """通过指定账号代理执行一次完整 token 刷新尝试。"""
     auth_method = normalize_account_auth_method(credentials.auth_method)
     base_request_data = {
         "client_id": credentials.client_id,
         "grant_type": "refresh_token",
         "refresh_token": credentials.refresh_token,
     }
-
     if auth_method == "graph":
         token_urls = [TOKEN_URL, COMMON_TOKEN_URL]
         request_attempts = [
@@ -4035,63 +4989,74 @@ async def get_access_token(credentials: AccountCredentials) -> str:
             dict(base_request_data),
         ]
 
-    try:
-        # 访问 login.microsoftonline.com 时使用站点设置中配置的出站代理
-        async with httpx.AsyncClient(timeout=30.0, proxy=get_network_proxy_url() or None) as client:
-            last_error_response: httpx.Response | None = None
-
-            for token_url in token_urls:
-                for token_request_data in request_attempts:
-                    response = await client.post(token_url, data=token_request_data)
-                    if response.is_success:
-                        token_data = response.json()
-                        access_token = token_data.get("access_token")
-                        if not access_token:
-                            logger.error(f"No access token in response for {credentials.email}")
-                            raise HTTPException(
-                                status_code=401,
-                                detail="Failed to obtain access token from response",
-                            )
-
-                        logger.info(
-                            "Successfully obtained %s access token for %s via %s",
-                            auth_method,
-                            credentials.email,
-                            token_url,
-                        )
-                        return access_token
-
-                    last_error_response = response
-                    detail = extract_graph_error_detail(response)
-                    logger.warning(
-                        "Token attempt failed for %s via %s: HTTP %s %s",
-                        credentials.email,
-                        token_url,
-                        response.status_code,
-                        detail,
+    last_error_response: httpx.Response | None = None
+    async with httpx.AsyncClient(timeout=30.0, proxies=to_httpx_proxy_url(proxy_url)) as client:
+        for token_url in token_urls:
+            for token_request_data in request_attempts:
+                response = await client.post(token_url, data=token_request_data)
+                if response.is_success:
+                    token_data = response.json()
+                    access_token = str(token_data.get("access_token") or "").strip()
+                    if not access_token:
+                        raise HTTPException(status_code=401, detail="Failed to obtain access token from response")
+                    return access_token, token_data, token_url
+                if response.status_code in PROXY_FAILURE_HTTP_STATUSES:
+                    raise httpx.ProxyError(
+                        f"代理隧道返回 HTTP {response.status_code}",
+                        request=response.request,
                     )
+                last_error_response = response
+                detail = extract_graph_error_detail(response)
+                logger.warning(
+                    "Token attempt failed for %s via %s: HTTP %s %s",
+                    credentials.email,
+                    token_url,
+                    response.status_code,
+                    detail,
+                )
 
-            if last_error_response is not None:
-                detail = extract_graph_error_detail(last_error_response)
-                if last_error_response.status_code == 400:
-                    raise HTTPException(status_code=401, detail=detail or "Invalid refresh token or client credentials")
-                raise HTTPException(status_code=401, detail=detail or "Authentication failed")
+    if last_error_response is not None:
+        detail = extract_graph_error_detail(last_error_response)
+        if last_error_response.status_code == 400:
+            raise HTTPException(status_code=401, detail=detail or "Invalid refresh token or client credentials")
+        raise HTTPException(status_code=401, detail=detail or "Authentication failed")
+    raise HTTPException(status_code=401, detail="Authentication failed")
 
-            raise HTTPException(status_code=401, detail="Authentication failed")
 
-    except httpx.HTTPStatusError as e:
-        logger.error(f"HTTP {e.response.status_code} error getting access token for {credentials.email}: {e}")
-        if e.response.status_code == 400:
-            raise HTTPException(status_code=401, detail="Invalid refresh token or client credentials")
-        raise HTTPException(status_code=401, detail="Authentication failed")
-    except httpx.RequestError as e:
-        logger.error(f"Request error getting access token for {credentials.email}: {e}")
-        raise HTTPException(status_code=500, detail="Network error during token acquisition")
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Unexpected error getting access token for {credentials.email}: {e}")
-        raise HTTPException(status_code=500, detail="Token acquisition failed")
+async def get_access_token(credentials: AccountCredentials) -> str:
+    """所有账号的 OAuth 请求只走账号级代理，并在网络失败时同国家回退。"""
+    proxy_url = require_account_proxy(credentials)
+    for attempt in range(2):
+        try:
+            access_token, token_data, token_url = await request_access_token_with_proxy(credentials, proxy_url)
+            # Token 成功只证明 HTTPS 代理可用，不能清零 IMAP / Graph 的连续失败计数。
+            persist_account_token_metadata(credentials, token_data, proxy_url)
+            logger.info(
+                "Successfully obtained %s access token for %s via %s through account proxy",
+                normalize_account_auth_method(credentials.auth_method),
+                credentials.email,
+                token_url,
+            )
+            return access_token
+        except httpx.RequestError as exc:
+            fallback_proxy = await handle_account_proxy_failure(
+                str(credentials.email),
+                proxy_url,
+                str(exc),
+            )
+            if attempt == 0 and fallback_proxy and fallback_proxy != proxy_url:
+                proxy_url = fallback_proxy
+                credentials.proxy_url = fallback_proxy
+                logger.warning("账户 %s 的 token 请求已切换到同国家代理 %s", credentials.email, fallback_proxy)
+                continue
+            logger.error("Request error getting access token for %s: %s", credentials.email, exc)
+            raise HTTPException(status_code=500, detail="Network error during token acquisition")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.error("Unexpected error getting access token for %s: %s", credentials.email, exc)
+            raise HTTPException(status_code=500, detail="Token acquisition failed")
+    raise HTTPException(status_code=500, detail="Token acquisition failed")
 
 
 def build_graph_headers(access_token: str) -> dict[str, str]:
@@ -4113,54 +5078,85 @@ def extract_graph_error_detail(response: httpx.Response) -> str:
     return str(payload.get("message") or response.text or "Graph API request failed")
 
 
-async def graph_api_get(access_token: str, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    try:
-        # 访问 graph.microsoft.com 时使用站点设置中配置的出站代理
-        async with httpx.AsyncClient(timeout=30.0, proxy=get_network_proxy_url() or None) as client:
-            response = await client.get(
-                f"{GRAPH_API_BASE_URL}{path}",
-                headers=build_graph_headers(access_token),
-                params=params,
+async def execute_graph_request(
+    credentials: AccountCredentials,
+    access_token: str,
+    method: str,
+    path: str,
+    params: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """通过账号代理执行 Graph 请求，失败时可按阈值切换同国家代理重试一次。"""
+    proxy_url = require_account_proxy(credentials)
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=30.0, proxies=to_httpx_proxy_url(proxy_url)) as client:
+                response = await client.request(
+                    method,
+                    f"{GRAPH_API_BASE_URL}{path}",
+                    headers=build_graph_headers(access_token),
+                    params=params,
+                    json=payload,
+                )
+                if response.status_code in PROXY_FAILURE_HTTP_STATUSES:
+                    raise httpx.ProxyError(
+                        f"代理隧道返回 HTTP {response.status_code}",
+                        request=response.request,
+                    )
+                response.raise_for_status()
+                proxy_pool_store.record_success(proxy_url)
+                if not response.content:
+                    return {}
+                return response.json()
+        except httpx.HTTPStatusError as exc:
+            detail = extract_graph_error_detail(exc.response)
+            logger.error(
+                "Graph API HTTP %s error for %s: %s",
+                exc.response.status_code,
+                path,
+                detail,
             )
-            response.raise_for_status()
-            return response.json()
-    except httpx.HTTPStatusError as e:
-        detail = extract_graph_error_detail(e.response)
-        logger.error("Graph API HTTP %s error for %s: %s", e.response.status_code, path, detail)
-        if e.response.status_code in {401, 403}:
-            raise HTTPException(status_code=401, detail=detail)
-        if e.response.status_code == 404:
-            raise HTTPException(status_code=404, detail=detail)
-        raise HTTPException(status_code=500, detail=detail)
-    except httpx.RequestError as e:
-        logger.error(f"Graph API request error for {path}: {e}")
-        raise HTTPException(status_code=500, detail="Network error during Graph API request")
+            if exc.response.status_code in {401, 403}:
+                raise HTTPException(status_code=401, detail=detail)
+            if exc.response.status_code == 404:
+                raise HTTPException(status_code=404, detail=detail)
+            raise HTTPException(status_code=500, detail=detail)
+        except httpx.RequestError as exc:
+            fallback_proxy = await handle_account_proxy_failure(
+                str(credentials.email),
+                proxy_url,
+                str(exc),
+            )
+            if attempt == 0 and fallback_proxy and fallback_proxy != proxy_url:
+                proxy_url = fallback_proxy
+                credentials.proxy_url = fallback_proxy
+                logger.warning("账户 %s 的 Graph 请求已切换到同国家代理 %s", credentials.email, fallback_proxy)
+                continue
+            logger.error("Graph API request error for %s: %s", path, exc)
+            raise HTTPException(status_code=500, detail="Network error during Graph API request")
+    raise HTTPException(status_code=500, detail="Network error during Graph API request")
 
 
-async def graph_api_patch(access_token: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-    try:
-        # 访问 graph.microsoft.com 时使用站点设置中配置的出站代理
-        async with httpx.AsyncClient(timeout=30.0, proxy=get_network_proxy_url() or None) as client:
-            response = await client.patch(
-                f"{GRAPH_API_BASE_URL}{path}",
-                headers=build_graph_headers(access_token),
-                json=payload,
-            )
-            response.raise_for_status()
-            if not response.content:
-                return {}
-            return response.json()
-    except httpx.HTTPStatusError as e:
-        detail = extract_graph_error_detail(e.response)
-        logger.error("Graph API HTTP %s error for %s: %s", e.response.status_code, path, detail)
-        if e.response.status_code in {401, 403}:
-            raise HTTPException(status_code=401, detail=detail)
-        if e.response.status_code == 404:
-            raise HTTPException(status_code=404, detail=detail)
-        raise HTTPException(status_code=500, detail=detail)
-    except httpx.RequestError as e:
-        logger.error(f"Graph API request error for {path}: {e}")
-        raise HTTPException(status_code=500, detail="Network error during Graph API request")
+async def graph_api_get(
+    access_token: str,
+    path: str,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    credentials = account_request_context_var.get()
+    if credentials is None:
+        raise HTTPException(status_code=400, detail="Graph 请求缺少账号级代理上下文")
+    return await execute_graph_request(credentials, access_token, "GET", path, params=params)
+
+
+async def graph_api_patch(
+    access_token: str,
+    path: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    credentials = account_request_context_var.get()
+    if credentials is None:
+        raise HTTPException(status_code=400, detail="Graph 请求缺少账号级代理上下文")
+    return await execute_graph_request(credentials, access_token, "PATCH", path, payload=payload)
 
 
 def format_graph_email_address(address_payload: dict[str, Any] | None) -> str:
@@ -4242,6 +5238,7 @@ async def evaluate_account_health(credentials: AccountCredentials) -> dict[str, 
         for field_name, field_value in {
             "refresh_token": credentials.refresh_token,
             "client_id": credentials.client_id,
+            "proxy_url": credentials.proxy_url,
         }.items()
         if not field_value
     ]
@@ -4272,11 +5269,12 @@ async def evaluate_account_health(credentials: AccountCredentials) -> dict[str, 
 
     if normalize_account_auth_method(credentials.auth_method) == "graph":
         try:
-            await graph_api_get(
-                access_token,
-                "/me/mailFolders/inbox",
-                params={"$select": "id,displayName,totalItemCount"},
-            )
+            with account_request_context(credentials):
+                await graph_api_get(
+                    access_token,
+                    "/me/mailFolders/inbox",
+                    params={"$select": "id,displayName,totalItemCount"},
+                )
             return build_account_health_record(
                 "healthy",
                 100,
@@ -4302,7 +5300,8 @@ async def evaluate_account_health(credentials: AccountCredentials) -> dict[str, 
     def _probe_imap() -> dict[str, Any]:
         connection = None
         try:
-            connection = imap_pool.get_connection(credentials.email, access_token)
+            connection = imap_pool.get_connection(credentials.email, access_token, require_account_proxy(credentials))
+            credentials.proxy_url = str(getattr(connection, "account_proxy_url", credentials.proxy_url))
             connection.noop()
             return build_account_health_record(
                 "healthy",
@@ -4487,6 +5486,144 @@ async def cancel_account_health_check() -> dict[str, Any]:
         return get_account_health_check_state()
 
 
+keepalive_state: dict[str, Any] = {
+    "running": False,
+    "last_run_at": None,
+    "next_run_at": None,
+    "checked": 0,
+    "failed": 0,
+    "last_error": "",
+}
+
+
+def get_keepalive_runtime_state() -> dict[str, Any]:
+    """返回保活调度状态，供设置页展示最近一次执行结果。"""
+    with account_health_check_lock:
+        return dict(keepalive_state)
+
+
+async def refresh_account_token_for_keepalive(email_id: str) -> dict[str, Any]:
+    """刷新一次 access token，并把可能轮换的 refresh token 持久化。"""
+    credentials = await get_account_credentials(email_id)
+    access_token = await get_access_token(credentials)
+    return {
+        "email_id": email_id,
+        "ok": bool(access_token),
+        "token_refreshed_at": datetime.utcnow().isoformat(),
+    }
+
+
+async def run_keepalive_once() -> dict[str, Any]:
+    """逐个刷新所有账号的 Token，单账号失败不会中断其余账号。"""
+    accounts_data = load_accounts_data()
+    checked = 0
+    failed = 0
+    errors: dict[str, str] = {}
+    with account_health_check_lock:
+        keepalive_state.update({
+            "running": True,
+            "last_error": "",
+        })
+    try:
+        for email_id in accounts_data:
+            try:
+                await refresh_account_token_for_keepalive(str(email_id))
+                checked += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failed += 1
+                errors[str(email_id)] = str(exc)
+                logger.warning("Token keepalive failed for %s: %s", email_id, exc)
+    finally:
+        with account_health_check_lock:
+            keepalive_state.update({
+                "running": False,
+                "last_run_at": datetime.utcnow().isoformat(),
+                "checked": checked,
+                "failed": failed,
+                "last_error": "; ".join(f"{key}: {value}" for key, value in errors.items())[:1000],
+            })
+    return {
+        "checked": checked,
+        "failed": failed,
+        "errors": errors,
+        "state": get_keepalive_runtime_state(),
+    }
+
+
+def ensure_keepalive_schedule(settings: dict[str, Any], now: datetime | None = None) -> datetime | None:
+    """仅在开关或间隔变化时重建截止时间，普通设置保存复用原计划。"""
+    current_time = now or datetime.now(timezone.utc)
+    interval_seconds = settings["interval_hours"] * 60 * 60
+    signature = f"{settings['enabled']}:{settings['interval_hours']}"
+    with account_health_check_lock:
+        existing_signature = str(keepalive_state.get("schedule_signature") or "")
+        existing_due_raw = keepalive_state.get("next_due_at")
+        existing_due = normalize_timestamp_sort_value(existing_due_raw)
+        if existing_signature != signature or not existing_due_raw:
+            next_due_at = current_time + timedelta(seconds=interval_seconds) if settings["enabled"] else None
+            keepalive_state["schedule_signature"] = signature
+            keepalive_state["next_due_at"] = next_due_at.isoformat() if next_due_at else None
+            keepalive_state["next_run_at"] = next_due_at.isoformat() if next_due_at else None
+            return next_due_at
+        if existing_due == datetime.min.replace(tzinfo=timezone.utc):
+            return None
+        return existing_due
+
+
+async def run_keepalive_scheduler() -> None:
+    """按固定截止时间保活；无关设置保存不会重置下一次执行时间。"""
+    while True:
+        settings = get_keepalive_settings()
+        interval_seconds = settings["interval_hours"] * 60 * 60
+        now = datetime.now(timezone.utc)
+        next_due_at = ensure_keepalive_schedule(settings, now)
+
+        if not settings["enabled"] or next_due_at is None:
+            try:
+                await asyncio.wait_for(keepalive_wakeup_event.wait(), timeout=60)
+                keepalive_wakeup_event.clear()
+            except asyncio.TimeoutError:
+                pass
+            continue
+
+        wait_seconds = max(0.0, (next_due_at - now).total_seconds())
+        if wait_seconds <= 0:
+            await run_keepalive_once()
+            next_due_at = datetime.now(timezone.utc) + timedelta(seconds=interval_seconds)
+            with account_health_check_lock:
+                keepalive_state["next_due_at"] = next_due_at.isoformat()
+                keepalive_state["next_run_at"] = next_due_at.isoformat()
+            continue
+
+        try:
+            await asyncio.wait_for(keepalive_wakeup_event.wait(), timeout=wait_seconds)
+            keepalive_wakeup_event.clear()
+        except asyncio.TimeoutError:
+            pass
+
+
+def start_keepalive_scheduler() -> None:
+    global keepalive_task
+    if keepalive_task and not keepalive_task.done():
+        return
+    keepalive_task = asyncio.create_task(run_keepalive_scheduler())
+
+
+async def stop_keepalive_scheduler() -> None:
+    global keepalive_task
+    task = keepalive_task
+    keepalive_task = None
+    if not task or task.done():
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
 # ============================================================================
 # IMAP核心服务 - 邮件列表
 # ============================================================================
@@ -4501,11 +5638,15 @@ async def list_graph_folder_emails(
     top_override: int | None = None,
 ) -> tuple[list[EmailItem], int]:
     graph_folder_key, _display_name = normalize_graph_folder_name(folder)
-    folder_meta = await graph_api_get(
-        access_token,
-        f"/me/mailFolders/{graph_folder_key}",
-        params={"$select": "id,displayName,totalItemCount"},
-    )
+    context_token = account_request_context_var.set(credentials)
+    try:
+        folder_meta = await graph_api_get(
+            access_token,
+            f"/me/mailFolders/{graph_folder_key}",
+            params={"$select": "id,displayName,totalItemCount"},
+        )
+    finally:
+        account_request_context_var.reset(context_token)
 
     params: dict[str, Any] = {
         "$select": "id,subject,from,toRecipients,receivedDateTime,isRead,hasAttachments",
@@ -4517,11 +5658,15 @@ async def list_graph_folder_emails(
     elif page > 1:
         params["$skip"] = (page - 1) * page_size
 
-    payload = await graph_api_get(
-        access_token,
-        f"/me/mailFolders/{graph_folder_key}/messages",
-        params=params,
-    )
+    context_token = account_request_context_var.set(credentials)
+    try:
+        payload = await graph_api_get(
+            access_token,
+            f"/me/mailFolders/{graph_folder_key}/messages",
+            params=params,
+        )
+    finally:
+        account_request_context_var.reset(context_token)
     messages = payload.get("value", [])
     email_items = [graph_message_to_email_item(message, folder) for message in messages if isinstance(message, dict)]
     total_emails = int(folder_meta.get("totalItemCount", len(email_items)) or 0)
@@ -4622,7 +5767,8 @@ async def list_emails(credentials: AccountCredentials, folder: str, page: int, p
             catalog = load_account_classifications_data()
             email_tag_map = load_email_tags_data().get("emails", {}).get(str(credentials.email), {})
             # 从连接池获取连接
-            imap_client = imap_pool.get_connection(credentials.email, access_token)
+            imap_client = imap_pool.get_connection(credentials.email, access_token, require_account_proxy(credentials))
+            credentials.proxy_url = str(getattr(imap_client, "account_proxy_url", credentials.proxy_url))
             
             all_emails_data = []
             
@@ -4794,13 +5940,17 @@ async def get_graph_email_details(credentials: AccountCredentials, message_id: s
 
     _folder_name, graph_message_id = parsed_message
     access_token = await get_access_token(credentials)
-    payload = await graph_api_get(
-        access_token,
-        f"/me/messages/{quote(graph_message_id, safe='')}",
-        params={
-            "$select": "id,subject,from,toRecipients,receivedDateTime,body",
-        },
-    )
+    context_token = account_request_context_var.set(credentials)
+    try:
+        payload = await graph_api_get(
+            access_token,
+            f"/me/messages/{quote(graph_message_id, safe='')}",
+            params={
+                "$select": "id,subject,from,toRecipients,receivedDateTime,body",
+            },
+        )
+    finally:
+        account_request_context_var.reset(context_token)
 
     body = payload.get("body") if isinstance(payload.get("body"), dict) else {}
     body_content = str(body.get("content") or "")
@@ -4832,11 +5982,15 @@ async def mark_graph_email_as_read(credentials: AccountCredentials, message_id: 
 
     _folder_name, graph_message_id = parsed_message
     access_token = await get_access_token(credentials)
-    await graph_api_patch(
-        access_token,
-        f"/me/messages/{quote(graph_message_id, safe='')}",
-        {"isRead": True},
-    )
+    context_token = account_request_context_var.set(credentials)
+    try:
+        await graph_api_patch(
+            access_token,
+            f"/me/messages/{quote(graph_message_id, safe='')}",
+            {"isRead": True},
+        )
+    finally:
+        account_request_context_var.reset(context_token)
 
 
 async def mark_imap_email_as_read(credentials: AccountCredentials, message_id: str) -> None:
@@ -4850,7 +6004,8 @@ async def mark_imap_email_as_read(credentials: AccountCredentials, message_id: s
     def _sync_mark_imap_email_as_read():
         imap_client = None
         try:
-            imap_client = imap_pool.get_connection(credentials.email, access_token)
+            imap_client = imap_pool.get_connection(credentials.email, access_token, require_account_proxy(credentials))
+            credentials.proxy_url = str(getattr(imap_client, "account_proxy_url", credentials.proxy_url))
             imap_client.select(folder_name)
             status, _data = imap_client.store(msg_id, '+FLAGS.SILENT', r'(\Seen)')
             if status != 'OK':
@@ -4924,7 +6079,8 @@ async def get_email_details(credentials: AccountCredentials, message_id: str) ->
         imap_client = None
         try:
             # 从连接池获取连接
-            imap_client = imap_pool.get_connection(credentials.email, access_token)
+            imap_client = imap_pool.get_connection(credentials.email, access_token, require_account_proxy(credentials))
+            credentials.proxy_url = str(getattr(imap_client, "account_proxy_url", credentials.proxy_url))
             
             # 选择正确的文件夹
             imap_client.select(folder_name)
@@ -5061,10 +6217,16 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         raise RuntimeError(f"Site settings path is a directory, expected a file: {SITE_SETTINGS_FILE}")
     if not SITE_SETTINGS_FILE.exists():
         _write_json_file(SITE_SETTINGS_FILE, get_default_site_settings())
+    if PROXY_POOL_FILE.exists() and PROXY_POOL_FILE.is_dir():
+        raise RuntimeError(f"Proxy pool path is a directory, expected a file: {PROXY_POOL_FILE}")
+    if not PROXY_POOL_FILE.exists():
+        _write_json_file(PROXY_POOL_FILE, {"proxies": []})
+    assign_missing_account_proxies()
     if ALL_EMAIL_SQLITE_FILE.exists() and ALL_EMAIL_SQLITE_FILE.is_dir():
         raise RuntimeError(f"All-email SQLite path is a directory, expected a file: {ALL_EMAIL_SQLITE_FILE}")
     initialize_all_email_sqlite()
     start_all_email_sqlite_auto_sync_scheduler()
+    start_keepalive_scheduler()
     ICON_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cleanup_expired_sessions()
     cleanup_expired_open_access()
@@ -5076,6 +6238,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         # 应用关闭
         logger.info("Shutting down Microsoft-Email-Manager...")
         await stop_all_email_sqlite_auto_sync_scheduler()
+        await stop_keepalive_scheduler()
         logger.info("Closing IMAP connection pool...")
         imap_pool.close_all_connections()
         logger.info("Application shutdown complete.")
@@ -5301,6 +6464,7 @@ async def get_site_settings(request: Request):
     return {
         **site_settings,
         "admin_login_url": f"{get_request_origin(request)}{admin_path}",
+        "keepalive_state": get_keepalive_runtime_state(),
     }
 
 
@@ -5311,7 +6475,162 @@ async def update_site_settings(payload: SiteSettingsPayload, request: Request):
     return {
         **saved,
         "admin_login_url": f"{get_request_origin(request)}{saved['admin_login_path']}",
+        "keepalive_state": get_keepalive_runtime_state(),
     }
+
+
+@app.get("/proxy-pool")
+async def get_proxy_pool(request: Request):
+    """读取代理池、账号占用关系和回退设置。"""
+    require_authenticated(request)
+    return build_proxy_pool_payload()
+
+
+@app.post("/proxy-pool")
+async def add_proxy_pool_entry(payload: ProxyPoolAddRequest, request: Request):
+    """新增单个代理并立即获取出口 IP、国家与延迟。"""
+    require_authenticated(request)
+    try:
+        normalized = normalize_proxy_url(payload.url)
+        proxy_pool_store.upsert(normalized, payload.label or "", payload.country_override or "")
+        result = await probe_and_store_proxy(normalized)
+        assign_missing_account_proxies()
+        return result
+    except ProxyValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/proxy-pool/bulk")
+async def add_proxy_pool_entries(payload: ProxyPoolBulkAddRequest, request: Request):
+    """批量新增代理，每条独立探测，避免一个坏代理中断整批。"""
+    require_authenticated(request)
+    result = await add_proxy_pool_items(payload.text)
+    result["account_assignment"] = assign_missing_account_proxies()
+    return result
+
+
+@app.put("/proxy-pool")
+async def update_proxy_pool_entry(payload: ProxyPoolUpdateRequest, request: Request):
+    """维护代理地址、备注、国家覆盖和启用状态。"""
+    require_authenticated(request)
+    current = proxy_pool_store.get(payload.id)
+    if not current:
+        raise HTTPException(status_code=404, detail="代理不存在")
+    usage = build_proxy_usage_map()
+    if usage.get(str(current.get("url") or "")) and normalize_proxy_url(payload.url) != normalize_proxy_url(current.get("url")):
+        raise HTTPException(status_code=409, detail="该代理已被邮箱占用，不能直接修改地址；请先重新绑定相关邮箱")
+    try:
+        updated = proxy_pool_store.update(
+            payload.id,
+            payload.url,
+            payload.label or "",
+            payload.country_override or "",
+            payload.enabled,
+        )
+        # “保存并探测”必须同步刷新新地址的出口信息，否则新 URL 无法参与分配。
+        probed = await probe_and_store_proxy(str(updated.get("url") or payload.url))
+        assign_missing_account_proxies()
+        return probed
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ProxyValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/proxy-pool/toggle")
+async def toggle_proxy_pool_entry(payload: ProxyPoolToggleRequest, request: Request):
+    """快速启用或停用代理；停用只影响后续分配。"""
+    require_authenticated(request)
+    current = proxy_pool_store.get(payload.id)
+    if not current:
+        raise HTTPException(status_code=404, detail="代理不存在")
+    return proxy_pool_store.update(
+        payload.id,
+        str(current.get("url") or ""),
+        str(current.get("label") or ""),
+        str(current.get("country_override") or ""),
+        payload.enabled,
+    )
+
+
+@app.post("/proxy-pool/delete")
+async def delete_proxy_pool_entry(payload: ProxyPoolIdRequest, request: Request):
+    """删除未被邮箱占用的代理。"""
+    require_authenticated(request)
+    current = proxy_pool_store.get(payload.id)
+    if not current:
+        raise HTTPException(status_code=404, detail="代理不存在")
+    used_by = build_proxy_usage_map().get(str(current.get("url") or ""), [])
+    if used_by:
+        raise HTTPException(status_code=409, detail=f"代理仍被 {len(used_by)} 个邮箱占用，不能删除")
+    if not proxy_pool_store.remove(payload.id):
+        raise HTTPException(status_code=404, detail="代理不存在")
+    return {"ok": True, "id": payload.id}
+
+
+@app.post("/proxy-pool/probe")
+async def probe_single_proxy(payload: ProxyPoolIdRequest, request: Request):
+    """重新探测单个代理。"""
+    require_authenticated(request)
+    current = proxy_pool_store.get(payload.id)
+    if not current:
+        raise HTTPException(status_code=404, detail="代理不存在")
+    return await probe_and_store_proxy(str(current.get("url") or ""))
+
+
+@app.post("/proxy-pool/probe-all")
+async def probe_all_proxies(request: Request):
+    """并发刷新全部代理的出口与延迟。"""
+    require_authenticated(request)
+    entries = proxy_pool_store.list()
+    semaphore = asyncio.Semaphore(4)
+
+    async def probe_one(entry: dict[str, Any]) -> dict[str, Any]:
+        async with semaphore:
+            return await probe_and_store_proxy(str(entry.get("url") or ""))
+
+    results = await asyncio.gather(*(probe_one(entry) for entry in entries), return_exceptions=True)
+    successful = 0
+    failed = 0
+    errors: list[str] = []
+    for result in results:
+        if isinstance(result, Exception):
+            failed += 1
+            errors.append(str(result))
+        elif result.get("ok"):
+            successful += 1
+        else:
+            failed += 1
+            errors.append(str(result.get("last_error") or result.get("url") or "探测失败"))
+    account_assignment = assign_missing_account_proxies()
+    return {
+        "total": len(entries),
+        "successful": successful,
+        "failed": failed,
+        "errors": errors[:20],
+        "account_assignment": account_assignment,
+        "pool": build_proxy_pool_payload(),
+    }
+
+
+@app.get("/proxy-pool/settings")
+async def get_proxy_pool_settings(request: Request):
+    require_authenticated(request)
+    settings = load_site_settings()
+    return get_proxy_fallback_settings(settings)
+
+
+@app.put("/proxy-pool/settings")
+async def update_proxy_pool_settings(payload: ProxyFallbackSettingsPayload, request: Request):
+    """保存代理不可用后的同国家回退开关与失败阈值。"""
+    require_authenticated(request)
+    settings = load_site_settings()
+    saved = save_site_settings({
+        **settings,
+        "proxy_fallback_enabled": payload.enabled,
+        "proxy_fallback_threshold": payload.threshold,
+    })
+    return get_proxy_fallback_settings(saved)
 
 
 @app.get("/api/api-keys")
@@ -5652,12 +6971,21 @@ async def delete_tag_definition(tag_key: str, request: Request):
 
 @app.post("/accounts/validate", response_model=AccountResponse)
 async def validate_account(credentials: AccountCredentials, request: Request):
-    """验证邮箱账户配置"""
+    """验证邮箱账户配置及其账号级代理。"""
     require_authenticated(request, allow_api_key=True)
     credentials.category_key = normalize_account_category_key(credentials.category_key)
     credentials.tag_keys = normalize_account_tag_keys(credentials.tag_keys, credentials.tags)
     credentials.tags = list(credentials.tag_keys)
     validate_catalog_references(credentials.category_key, credentials.tag_keys, load_account_classifications_data())
+
+    if credentials.proxy_url:
+        proxy_url = await prepare_requested_account_proxy(str(credentials.email), credentials.proxy_url)
+        ensure_proxy_binding_is_unique(str(credentials.email), proxy_url)
+    else:
+        proxy_url = resolve_proxy_for_account(str(credentials.email))
+    credentials.proxy_url = proxy_url
+    credentials.proxy_group_key = normalize_email_alias_key(str(credentials.email))
+
     await validate_account_credentials(credentials)
     return AccountResponse(
         email_id=credentials.email,
@@ -5667,7 +6995,7 @@ async def validate_account(credentials: AccountCredentials, request: Request):
 
 @app.post("/accounts", response_model=AccountResponse)
 async def register_account(credentials: AccountCredentials, request: Request):
-    """注册或更新邮箱账户"""
+    """注册或更新邮箱账户，并原子绑定唯一账号级代理。"""
     require_authenticated(request, allow_api_key=True)
     try:
         credentials.auth_method = normalize_account_auth_method(credentials.auth_method)
@@ -5675,11 +7003,25 @@ async def register_account(credentials: AccountCredentials, request: Request):
         credentials.tag_keys = normalize_account_tag_keys(credentials.tag_keys, credentials.tags)
         credentials.tags = list(credentials.tag_keys)
         validate_catalog_references(credentials.category_key, credentials.tag_keys, load_account_classifications_data())
-        health_record = await validate_account_credentials(credentials)
 
-        # 保存凭证
-        await save_account_credentials(credentials.email, credentials)
-        save_account_health_record(credentials.email, health_record)
+        # 注册先用预留占用代理；网络验证期间，回退和历史补齐不会拿到同一出口。
+        reservation_token = ""
+        try:
+            async with account_registration_lock:
+                if credentials.proxy_url:
+                    proxy_url = await prepare_requested_account_proxy(str(credentials.email), credentials.proxy_url)
+                else:
+                    proxy_url = resolve_proxy_for_account(str(credentials.email))
+                reservation_token = reserve_proxy_binding(str(credentials.email), proxy_url)
+                credentials.proxy_url = proxy_url
+                credentials.proxy_group_key = normalize_email_alias_key(str(credentials.email))
+
+                health_record = await validate_account_credentials(credentials)
+                ensure_proxy_binding_is_unique(str(credentials.email), proxy_url)
+                await save_account_credentials(credentials.email, credentials)
+                save_account_health_record(credentials.email, health_record)
+        finally:
+            release_proxy_binding(str(credentials.email), reservation_token)
 
         return AccountResponse(
             email_id=credentials.email,
@@ -5688,6 +7030,8 @@ async def register_account(credentials: AccountCredentials, request: Request):
 
     except HTTPException:
         raise
+    except ProxyValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"Error registering account: {e}")
         raise HTTPException(status_code=500, detail="Account registration failed")
@@ -5838,8 +7182,19 @@ async def update_account_classification(email_id: str, payload: UpdateAccountCla
         credentials.tag_keys = tag_keys
         credentials.tags = list(tag_keys)
 
-        # 保存更新后的凭证
-        await save_account_credentials(email_id, credentials)
+        # 只更新分类字段，避免把同时轮换的 Token 或代理回退结果覆盖掉。
+        with account_data_mutation():
+            accounts = _read_json_file(ACCOUNTS_FILE, {})
+            accounts = accounts if isinstance(accounts, dict) else {}
+            account_data = accounts.get(email_id)
+            if not isinstance(account_data, dict):
+                raise HTTPException(status_code=404, detail=f"Account {email_id} not found")
+            account_data["category_key"] = category_key
+            account_data["tag_keys"] = tag_keys
+            account_data.pop("tags", None)
+            accounts[email_id] = account_data
+            _write_json_file(ACCOUNTS_FILE, accounts)
+        clear_all_email_query_cache()
 
         return AccountResponse(
             email_id=email_id,
@@ -5892,7 +7247,7 @@ def purge_account_related_data(email_id: str) -> bool:
 
     返回 True 表示账户存在并已删除；False 表示 accounts.json 中不存在该账户。
     """
-    with auth_lock:
+    with account_data_mutation():
         accounts = _read_json_file(ACCOUNTS_FILE, {})
         accounts = accounts if isinstance(accounts, dict) else {}
         if email_id not in accounts:
@@ -6053,7 +7408,7 @@ async def fetch_remote_domain_icon(domain: str, size: int) -> tuple[bytes | None
         "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
     }
     # 出站请求统一走站点设置中配置的代理（未配置则直连）
-    async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, headers=headers, proxy=get_network_proxy_url() or None) as client:
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, headers=headers, proxies=to_httpx_proxy_url(get_network_proxy_url()) if get_network_proxy_url() else None) as client:
         for url in sources:
             try:
                 response = await client.get(url)
